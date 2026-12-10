@@ -5,8 +5,8 @@
 
 set -euo pipefail
 
-# Resolve the directory THIS script lives in (portable)
-LAUNCHER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Resolve the directory THIS script lives in (portable, follows symlinks)
+LAUNCHER_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 REPO_ROOT="$(cd "${LAUNCHER_DIR}/.." && pwd)"
 
 # Use the downloaded scrcpy release directly (portable, no extra copy needed)
