@@ -1,159 +1,116 @@
-<div align="center">
+# Android Mirror
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.svg">
-  <img src="docs/banner-light.svg" alt="scrcx — Android apps as real desktop windows" width="720">
-</picture>
+A realistic, modern Android phone frame around a live scrcpy mirror. The video and frame are permanently glued as one window — move, resize, or close the frame and the mirror goes with it.
 
-[![License](https://img.shields.io/badge/license-MIT-22dd88?style=flat-square)](LICENSE) [![Python](https://img.shields.io/badge/python-3.8%2B-3d7ae0?style=flat-square)](#) [![Platform](https://img.shields.io/badge/platform-Linux-4a5568?style=flat-square)](#) [![scrcpy](https://img.shields.io/badge/scrcpy-v5.0.1-e06c3d?style=flat-square)](https://github.com/Genymobile/scrcpy) [![stars](https://img.shields.io/github/stars/franklinatongo-code/android-mirroring?style=flat-square&color=default)](https://github.com/franklinatongo-code/android-mirroring/stargazers)
+![Android Mirror](docs/screenshot.png)
 
-![scrcx demo: launching instagram + youtube as desktop windows](docs/demo.gif)
+## Features
 
-```zsh
-./bin/scrcx app-window yt insta dc             # three apps, three resizable windows
-./bin/scrcx see                                # screenshot + OCR → tap-ready coordinates
-./bin/scrcx tap --text "Sign in"               # tap the thing, not the pixels
-./bin/scrcx rewind --ago 90 --save before.png  # time machine over the last 5 minutes
-./bin/scrcx unlock --pin <pin> --stealth       # unlock without the screen ever showing
-```
+- **Modern AVD-style frame** — Pixel 9 (default), Pixel 8, or Pixel 3a art with thin bezels, rounded screen corners, and punch-hole camera
+- **Perfect alignment** — Screen content fits exactly inside the cut-out (compresses artwork's middle band to match 18.5:9 phone aspect)
+- **One window** — Frame and video are X11-reparented; they move, raise, and close together
+- **Low latency** — Uses the real `scrcpy` binary with software decoding (`--hwdec=disabled`)
+- **PC audio** — Phone sound plays on your speakers (AAC → FLAC → raw fallback, cached per device)
+- **Movable** — Drag anywhere on the frame to reposition
+- **Keyboard focus** — Managed window (not override-redirect) so shortcuts like `Alt+H` (Home) work
 
-*46 s demo with sound: [docs/demo.mp4](docs/demo.mp4)*
-
-</div>
-
----
-
-## Why
-
-Your phone is the best touchscreen computer you own, and the worst mouse-and-keyboard machine
-you own. scrcx fixes that: apps float out of the phone into real windows, and every action a
-human can make — see, tap, type, scroll, drag, unlock — becomes a composable terminal command
-with plain JSON answers. That makes it the perfect hands for an AI agent driving your phone,
-or for your own tired hands after 6 pm.
-
-- **App windows** — one or many apps as flex-resizable desktop windows, at real display resolution
-- **See → act loop** — `see` returns OCR words with coordinates you can pass straight to `tap`
-- **Time machine** — a 5-minute ring buffer on the PC; rewinds to any moment in 0.2 s
-- **Full audio** — phone sound on your speakers, phone mic or media to a file, camera as a window
-- **Zero pip deps** — Python 3 stdlib only; `adb`, `ffmpeg`, `tesseract` are the only outside tools
-
-## Feature map
-
-| Command | What you get |
-| --- | --- |
-| `app-window yt insta dc` | phone apps as separate desktop windows (`--size`, `--maximize`, `--no-audio`, …) |
-| `see` / `find` / `tap --text` | OCR + JSON screen understanding, click-on-text |
-| `text` / `key` / `swipe` / `scroll` | full input injection |
-| `clip get` / `clip set` | shared clipboard phone ↔ PC |
-| `record` / `replay` | capture gestures as JSON, replay faster/slower |
-| `record-video` / `audio-capture` / `audio-play` / `camera` | capture screen, sound, or camera |
-| `push` / `pull` / `send-file --scan` / `file A:/x B:/x` | file transfer, phone↔PC and phone↔phone |
-| `install app.apk` | sideload |
-| `watch` | browser mirror over HTTP, shareable on LAN |
-| `gui` / `gui-app` | point-and-click web control center / native Tk panel |
-| `unlock --pin × --stealth [--wake]` | power on + PIN, screen stays black (or ends lit) |
-| `action screen-on / screen-off` | display power that survives their instant-lock |
-| `hud` / `timeline` / `dcaps` | battery/thermal/fps, ring depth, device codecs |
-| `mirror -- <flags>` | raw stock-scrcpy passthrough for anything else |
-
-Fuzzy app names included: `yt ig wa fb tg dc gh gm gg sn` are aliases, `whats`, `snap`,
-`instgrm`, `yorutube` all resolve — dots mean raw package names.
-
-## Quickstart
+## Quick Start
 
 ```bash
-git clone https://github.com/franklinatongo-code/android-mirroring.git
-cd android-mirroring
-./setup.sh                 # installs adb/ffmpeg/tesseract, fetches the scrcpy-server jar
-./bin/scrcx devices        # phone over USB with USB debugging on
-./bin/scrcx connect        # starts the per-device daemon (video + control + ring buffer)
-./bin/scrcx see
+git clone https://github.com/YOUR_USERNAME/android-mirror.git
+cd android-mirror
+./install.sh
 ```
 
-Python 3 stdlib only. `app-window`, `mirror`, `record-video`, `audio-*`, `camera` and `dcaps`
-additionally use a scrcpy v5.0.1 client build if present; everything else runs on the bundled
-server jar. Full manual: [MANUAL.md](MANUAL.md). Agent cheat-sheet: [AGENTS.md](AGENTS.md).
+Then click **Android Mirror** in your app menu or on your desktop.
 
-## How it works, briefly
+### Requirements
 
-scrcx speaks the exact scrcpy v5.0.1 wire protocol in pure Python: reverse-tunnel sockets to the
-device, the stock server captures video + control; the PC side decodes frames, OCRs them, keeps a
-ring buffer and exposes a tiny JSON HTTP API. One daemon per phone; every CLI command talks to it.
+- Linux with X11 (works on Wayland via XWayland)
+- `adb` in PATH
+- Android phone connected via USB with **USB debugging enabled**
+- Accept the USB debugging authorization prompt on the phone
 
-<details>
-<summary><b>Wire protocol conformance (source of truth: Genymobile/scrcpy v5.0.1 server/src)</b></summary>
+First run downloads scrcpy v5.0.1 (~20 MB) automatically.
 
-| piece | upstream file |
-| --- | --- |
-| socket order + dummy byte | `device/DesktopConnection.java` |
-| device name 64-byte field | `DesktopConnection.sendDeviceMeta` |
-| codec id / session / frame | `device/Streamer.java` |
-| control messages | `control/ControlMessageReader.java` (types 0–22) |
-| device messages (clipboard) | `control/DeviceMessageWriter.java` |
-| server options | `Options.java` |
-| version check | exact `5.0.1` |
+## Usage
 
-</details>
+```bash
+# Run directly (after install)
+./bin/scrcpy-launcher
 
-<details>
-<summary><b>Complete feature board (16 planned + stock-scrcpy parity)</b></summary>
-
-| # | Feature | Where | Status |
-|---|---------------------------------------------|---------------------------------------------|--------|
-| 1 | Many phones in one window | `scrcx devices` + `--serial`, `scrcx app-window` | ship (CLI); SDL grid: phase |
-| 2 | PC sound → phone speakers | | phase |
-| 3 | PC webcam/mic → phone | reverse direction (CameraX injection) | phase |
-| 4 | Copy text you see (OCR select) | `scrcx ocr --clip`, `see`, `clip set` | ship |
-| 5 | Record & replay gestures | `scrcx record start/stop`, `replay` | ship |
-| 6 | Performance HUD | `scrcx hud`, `see` bundle | ship |
-| 7 | Many watchers / browser mirror | `scrcx watch` (MJPEG) | ship |
-| 8 | HDR video | server-side pixel source | phase |
-| 9 | Time-machine rewind buffer | `rewind --ago N`, `timeline` | ship |
-| 10 | AI agent full control loop | `see` → `tap --text` → `see`, AGENTS.md | ship |
-| 11 | Phone as extra PC monitor | v4l2/kms reverse | phase |
-| 12 | KVM shared mouse/keyboard | SDL edge-transition hook | phase |
-| 13 | Drag file phone A → B / push pull | `file`, `push`, `pull` | ship |
-| 14 | Internet pair / open watchers | token relay | next |
-| 15 | HID beyond kbd/mouse | TYPE_UHID_* wired | next |
-| 16 | Parallel users / cloned phone | server multi-user API | phase |
-
-Stock-scrcpy parity (v5.0.1): any client flag via `mirror --`, screen recording, audio capture
-(AAC/FLAC/raw auto-detect), audio-only playback, camera mirroring, V4L2 sink, HID keyboard/mouse/OTG,
-APK install, push + media scan, encoder/camera/app listing, screen off/on/rotate shortcuts,
-virtual-display app windows — all shipped and verified.
-
-</details>
-
-<details>
-<summary><b>Project layout &amp; verified-on-device log</b></summary>
-
-```
-android-mirroring/
-├── bin/scrcx       CLI entry
-├── scrcx/          adb, protocol, daemon, control, video_reader, cli, gui, desktop
-├── vendor/         bundled scrcpy-server-v5.0.1 jar
-└── docs/           demo.mp4 + demo.gif
+# With options
+./bin/scrcpy-launcher [frame] [height] [serial]
+./bin/scrcpy-launcher pixel_8 900
+./bin/scrcpy-launcher pixel_3a 80% SERIAL123
 ```
 
-Verified live (2026-10-27, Samsung SM-G955F / Android 13): session connect/status/disconnect,
-see (full-res OCR + tap coords + battery/temp), tap/text/swipe/long_press/keys, clipboard
-round-trip, 148 s ring with `rewind --ago 30`, gesture record/replay, MJPEG `/stream` HTTP 200,
-push/pull/byte-verified transfers, 567 apps listed, app windows for WhatsApp/Messages/YouTube/
-Chrome/Snapchat/Instagram/Discord (fuzzy names), audio to PC speakers, AAC/FLAC capture, camera,
-recorded mp4, stealth unlock end-to-end, screen on/off under instant-lock, daemon self-heal.
+**Frames:** `pixel_9` (default), `pixel_8`, `pixel_3a`  
+**Height:** pixels (e.g., `900`) or percentage of screen height (e.g., `90%`)
 
-</details>
+### Keyboard Shortcuts (when window focused)
 
-## Contributing
+- `Alt+H` — Home
+- `Alt+B` — Back
+- `Alt+R` — Recents
+- `Ctrl+Q` / `Escape` — Close window
 
-Issues and PRs welcome — the codebase is small, documented, and stdlib-only on purpose.
+### Mouse
+
+- Click/tap on screen → taps phone
+- Drag on screen → swipes phone
+- Drag on frame border → moves entire window
+
+## How It Works
+
+1. **Launcher** (`bin/scrcpy-launcher`) ensures scrcpy is downloaded, finds the device, and invokes the Python viewer.
+2. **Viewer** (`scrcx/phone.py`) loads the frame art, creates a shaped Tk window, and launches `scrcpy-real` with `--window-borderless` and exact screen dimensions.
+3. **Reparenting** — The scrcpy X11 window is reparented into a container inside the Tk frame using `XReparentWindow`, then forced to `(0,0)` with repeated geometry enforcement (SDL3 repositions after reparent).
+4. **Shaping** — The frame window gets a bounding/input shape matching the phone silhouette. A second shaped overlay draws rounded screen corners and the camera cutout *above* the video.
+5. **Audio** — Tries AAC (OMX.google.aac.encoder) first, falls back to FLAC, then raw, then no-audio; winner cached in `~/.local/state/scrcx/audio-<serial>.json`.
+
+## Project Structure
+
+```
+android-mirror/
+├── bin/
+│   ├── scrcpy-launcher      # Main entry point (downloads scrcpy, runs viewer)
+│   └── install.sh           # Creates desktop entry + desktop shortcut
+├── frames/
+│   ├── pixel_9/             # Default modern frame (back.webp, mask.webp, layout)
+│   ├── pixel_8/             # Alternate modern frame
+│   └── pixel_3a/            # Legacy 18.5:9 frame
+├── scrcx/
+│   ├── phone.py             # Framed mirror viewer (Tk + Xlib)
+│   ├── cli.py               # scrcx CLI (see, tap, app-window, etc.)
+│   └── ...                  # Other scrcx modules
+├── install.sh               # Installer (run this)
+└── README.md
+```
+
+## Frame Art Credits
+
+- Pixel 8/9 artwork extracted from Android Studio AVD device definitions
+- Licensed under the Android Open Source Project (Apache 2.0)
+- See `frames/README.md` for details
+
+## Troubleshooting
+
+**Window invisible / not in app menu**  
+Run `update-desktop-database ~/.local/share/applications` and log out/in.
+
+**Keyboard shortcuts don't work**  
+Click the frame first to focus it. The window uses `_NET_WM_WINDOW_TYPE_NORMAL` with Motif hints to remove decorations while keeping focus ability.
+
+**Green/corrupt video**  
+Hardware decoding is disabled (`--hwdec=disabled`). If you modified flags, ensure this stays off.
+
+**Audio not playing**  
+Check `pactl list sink-inputs` for `application.name = "scrcpy"`. Try `./bin/scrcpy-launcher pixel_9 900 --no-audio` to test video only.
+
+**Device unauthorized**  
+Reconnect USB, enable USB debugging on phone, accept the RSA fingerprint prompt.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). scrcpy is by Genymobile under Apache-2.0; this project bundles its
-unmodified server jar for convenience.
-
-<div align="center">
-<br>
-<sub>Built on <a href="https://github.com/Genymobile/scrcpy">Genymobile/scrcpy v5.0.1</a> · docs: <a href="MANUAL.md">MANUAL</a> · <a href="AGENTS.md">AGENTS</a></sub>
-</div>
+MIT — Frame art is Apache 2.0 (AOSP). scrcpy is Apache 2.0 (Genymobile).

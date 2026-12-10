@@ -22,29 +22,42 @@ def _read_exact(sock, n):
 
 
 class FrameRing:
-    def __init__(self, fps=5, width=640, quality=4, max_age=300):
-        self.fps = fps
+    def __init__(self, fps=5, width=640, quality=4, max_age=300, live_fps=30):
+        self.fps = max(1, int(fps))
+        # Decode frames at live_fps for a smooth mirror window, but only put
+        # fps frames per second into the history ring (rewind/seek).
+        self.live_fps = max(self.fps, int(live_fps or self.fps))
         self.width = width
         self.quality = quality
         self.max_age = max_age
         self.ring = deque(maxlen=max(60, fps * max_age))
         self.lock = threading.Lock()
         self.latest = None
+        self.live = None
+        self.last_ring_t = 0.0
         self.frames_seen = 0
         self.bytes_seen = 0
 
     def add(self, t, data):
         with self.lock:
-            self.ring.append((t, data))
-            self.latest = (t, data)
+            self.live = (t, data)
             self.frames_seen += 1
+            # Store every frame when the decoder is not running faster than
+            # the ring rate; otherwise throttle history to fps.
+            if self.live_fps <= self.fps or not self.ring or t - self.last_ring_t >= (1.0 / self.fps) - 0.005:
+                self.ring.append((t, data))
+                self.latest = (t, data)
+                self.last_ring_t = t
 
     def size(self):
         with self.lock:
             return len(self.ring)
 
     def newest(self):
+        """Newest decoded frame (live), falling back to ring history."""
         with self.lock:
+            if self.live is not None:
+                return self.live
             return self.latest
 
     def at_ago(self, seconds):
@@ -145,7 +158,7 @@ class VideoThread(threading.Thread):
                 "-an",
                 "-sn",
                 "-vf",
-                f"fps={self.ring.fps},scale={self.ring.width}:-2",
+                f"fps={self.ring.live_fps},scale={self.ring.width}:-2",
                 "-q:v",
                 str(self.ring.quality),
                 "-f",

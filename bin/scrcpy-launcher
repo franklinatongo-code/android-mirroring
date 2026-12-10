@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Android Mirror Launcher
+# Downloads scrcpy if needed, then runs the framed mirror
+
+set -euo pipefail
+
+SCRCX_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRCX_PY="${SCRCX_DIR}/scrcx"
+FRAMES_DIR="${SCRCX_DIR}/frames"
+SCRCpy_DIR="${SCRCX_DIR}/scrcpy-bin"
+SCRCpy_BIN="${SCRCpy_DIR}/scrcpy"
+SCRCpy_REAL="${SCRCpy_DIR}/scrcpy-real"
+
+DEFAULT_FRAME="pixel_9"
+DEFAULT_HEIGHT="90%"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+NC='\033[0m'
+
+log_info() { echo -e "${GREEN}[info]${NC} $*"; }
+log_warn() { echo -e "${YELLOW}[warn]${NC} $*"; }
+log_err() { echo -e "${RED}[err]${NC} $*"; }
+
+download_scrcpy() {
+    local version="v5.0.1"
+    local url="https://github.com/Genymobile/scrcpy/releases/download/${version}/scrcpy-linux-x86_64-${version}.tar.gz"
+    local tmp_tar="/tmp/scrcpy-${version}.tar.gz"
+
+    log_info "Downloading scrcpy ${version}..."
+    mkdir -p "${SCRCpy_DIR}"
+    if ! curl -L -o "${tmp_tar}" "${url}"; then
+        log_err "Failed to download scrcpy"
+        return 1
+    fi
+    log_info "Extracting..."
+    tar -xzf "${tmp_tar}" -C "${SCRCpy_DIR}" --strip-components=1
+    rm -f "${tmp_tar}"
+
+    # Rename original binary to scrcpy-real
+    if [[ -f "${SCRCpy_DIR}/scrcpy" && ! -f "${SCRCpy_REAL}" ]]; then
+        mv "${SCRCpy_DIR}/scrcpy" "${SCRCpy_REAL}"
+    fi
+    log_info "scrcpy ready at ${SCRCpy_REAL}"
+}
+
+ensure_scrcpy() {
+    if [[ ! -x "${SCRCpy_REAL}" ]]; then
+        log_warn "scrcpy not found, downloading..."
+        download_scrcpy || return 1
+    fi
+}
+
+get_device_serial() {
+    local serial
+    serial=$(adb devices 2>/dev/null | awk '/device$/{print $1; exit}')
+    if [[ -z "${serial}" ]]; then
+        log_err "No authorized USB device found. Connect phone, enable USB debugging, accept prompt."
+        return 1
+    fi
+    echo "${serial}"
+}
+
+main() {
+    local frame="${1:-${DEFAULT_FRAME}}"
+    local height="${2:-${DEFAULT_HEIGHT}}"
+    local serial="${3:-}"
+
+    ensure_scrcpy || exit 1
+
+    if [[ -z "${serial}" ]]; then
+        serial=$(get_device_serial) || exit 1
+    fi
+
+    log_info "Starting mirror for ${serial} with frame ${frame}..."
+    export PYTHONPATH="${SCRCX_PY}:${PYTHONPATH:-}"
+    exec python3 -m scrcx.phone "${serial}" "${SCRCpy_REAL}" \
+        --frame "${frame}" \
+        --height "${height}" \
+        "$@"
+}
+
+main "$@"

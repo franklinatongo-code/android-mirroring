@@ -1,0 +1,714 @@
+"""Framed scrcpy mirror: the real scrcpy window glued inside AVD phone art.
+
+The downloaded scrcpy binary does the mirroring (video + audio on the PC at
+full speed).  Its X11 window is reparented into a container inside this Tk
+window, so the frame and the video are literally one window: moving, raising,
+or closing the frame does the same to the mirror.
+
+Modern Android Studio device art (Pixel 8/9) is 20:9 while this phone is
+18.5:9.  Instead of stretching the video, the straight middle band of the
+artwork is compressed so the cut-out exactly matches the phone screen.  A
+second, shaped child window draws the rounded screen corners and the punch-hole
+camera above the video, and lets clicks through to scrcpy.
+"""
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import time
+import tkinter as tk
+import traceback
+from tkinter import messagebox
+
+from PIL import Image, ImageChops, ImageTk
+
+STATE = os.path.expanduser("~/.local/state/scrcx")
+TMP = "/tmp/opencode"
+FRAMES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frames")
+DEFAULT_FRAME = "pixel_9"
+FALLBACK_ASPECT = 1280.0 / 622.0
+
+AUDIO_TRIES = [
+    ("aac", ["--audio-codec=aac", "--audio-encoder=OMX.google.aac.encoder"]),
+    ("default", []),
+    ("flac", ["--audio-codec=flac", "--audio-encoder=OMX.google.flac.encoder"]),
+    ("none", ["--no-audio"]),
+]
+
+
+# ---------------------------------------------------------------- artwork
+
+
+def _parse_layout(path):
+    raw = open(path).read()
+    dm = re.search(r"display\s*\{[^}]*?width\s+(\d+)[^}]*?height\s+(\d+)", raw, re.S)
+    lm = re.search(r"layouts\s*\{.*?width\s+(\d+).*?height\s+(\d+)", raw, re.S)
+    pm = re.search(r"part2\s*\{\s*name\s+device\s*x\s+(\d+)\s*y\s+(\d+)", raw, re.S)
+    bm = re.search(r"background\s*\{[^}]*?image\s+([\w.-]+)", raw, re.S)
+    fm = re.search(r"foreground\s*\{[^}]*?mask\s+([\w.-]+)", raw, re.S)
+    if not (dm and lm and pm):
+        raise RuntimeError(f"cannot parse frame layout: {path}")
+    return {
+        "screen": (int(dm.group(1)), int(dm.group(2))),
+        "display_xy": (int(pm.group(1)), int(pm.group(2))),
+        "size": (int(lm.group(1)), int(lm.group(2))),
+        "bg_image": bm.group(1) if bm else None,
+        "fg_image": fm.group(1) if fm else None,
+    }
+
+
+def _pick_art(folder, preferred, candidates):
+    for name in ([preferred] if preferred else []) + list(candidates):
+        if name and os.path.isfile(os.path.join(folder, name)):
+            return name
+    return None
+
+
+def _compress_band(img, y0, y1, new_mid):
+    """Keep the top and bottom bezels, compress only the straight middle."""
+    w, h = img.size
+    new_mid = max(1, int(round(new_mid)))
+    top = img.crop((0, 0, w, y0))
+    mid = img.crop((0, y0, w, y1)).resize((w, new_mid), Image.Resampling.LANCZOS)
+    bottom = img.crop((0, y1, w, h))
+    out = Image.new("RGBA", (w, y0 + new_mid + bottom.height), (0, 0, 0, 0))
+    out.paste(top, (0, 0))
+    out.paste(mid, (0, y0))
+    out.paste(bottom, (0, y0 + new_mid))
+    return out
+
+
+class FrameArt:
+    def __init__(self, name, height, screen_aspect=FALLBACK_ASPECT):
+        folder = os.path.join(FRAMES_DIR, name)
+        if not os.path.isdir(folder):
+            raise RuntimeError(f"frame {name!r} not found in {FRAMES_DIR}")
+        lay = _parse_layout(os.path.join(folder, "layout"))
+        self.name = name
+        dw, dh = lay["screen"]
+        dx, dy = lay["display_xy"]
+        ar_w, ar_h = lay["size"]
+
+        bg_name = _pick_art(folder, lay["bg_image"], ("back.webp", "port_back.webp"))
+        if not bg_name:
+            raise RuntimeError(f"frame {name!r} has no body image")
+        fg_name = _pick_art(folder, lay["fg_image"], ("mask.webp", "rounded_corners.webp"))
+        bg = Image.open(os.path.join(folder, bg_name)).convert("RGBA")
+        if bg.size != (ar_w, ar_h):
+            ar_w, ar_h = bg.size
+
+        # Compress the display band so the cut-out matches the phone screen.
+        band_ratio = screen_aspect / (dh / dw) if dh and dw else 1.0
+        band_ratio = max(0.5, min(1.5, band_ratio))
+        mid = dh * band_ratio
+        art_h = ar_h - dh + mid
+        scale = float(height) / art_h if art_h else 1.0
+
+        self.height = int(round(height))
+        self.width = round(ar_w * scale)
+        self.screen_size = (max(2, round(dw * scale)), max(2, round(mid * scale)))
+        self.screen_pos = (round(dx * scale), round(dy * scale))
+
+        self.back = _compress_band(bg, dy, dy + dh, mid).resize(
+            (self.width, self.height), Image.Resampling.LANCZOS
+        )
+
+        self.fore = None
+        fpath = os.path.join(folder, "port_fore.webp")
+        if os.path.isfile(fpath):
+            candidate = Image.open(fpath).convert("RGBA")
+            if candidate.getchannel("A").getextrema()[1] > 0:
+                self.fore = candidate.resize((self.width, self.height), Image.Resampling.LANCZOS)
+
+        self.fg = None
+        if fg_name:
+            self.fg = Image.open(os.path.join(folder, fg_name)).convert("RGBA").resize(
+                self.screen_size, Image.Resampling.LANCZOS
+            )
+
+        self.rgba = self._compose()
+        self._shape = self._make_shape()
+
+    def _compose(self):
+        """Body plus mask/camera, with the screen area left transparent."""
+        img = self.back.copy()
+        if self.fore is not None:
+            img.alpha_composite(self.fore, (0, 0))
+
+        sx, sy = self.screen_pos
+        sw, sh = self.screen_size
+        base = img.crop((sx, sy, sx + sw, sy + sh))
+        layer = base.copy()
+        keep = base.getchannel("A").copy()
+        if self.fg is not None:
+            layer.alpha_composite(self.fg)
+            keep = ImageChops.lighter(keep, self.fg.getchannel("A"))
+        keep = keep.point(lambda a: 255 if a > 0 else 0)
+
+        img.paste((0, 0, 0, 0), (sx, sy, sx + sw, sy + sh))
+        img.paste(layer, (sx, sy), keep)
+        return img
+
+    def _make_shape(self):
+        mask = self.rgba.getchannel("A").point(lambda a: 255 if a > 24 else 0).convert("L")
+        sx, sy = self.screen_pos
+        sw, sh = self.screen_size
+        mask.paste(255, (sx, sy, sx + sw, sy + sh))
+        return mask.convert("1", dither=Image.Dither.NONE)
+
+    def image(self):
+        """Full frame RGB for the Tk background (screen area is black)."""
+        bg = Image.new("RGBA", (self.width, self.height), (0, 0, 0, 255))
+        bg.alpha_composite(self.rgba)
+        return bg.convert("RGB")
+
+    def shape_mask(self):
+        """Whole phone silhouette, including the screen rectangle."""
+        return self._shape
+
+    def input_mask(self):
+        """Whole silhouette: the child video window handles its own clicks."""
+        return self._shape
+
+    def overlay(self):
+        """Mask/camera pixels that must be drawn above the video."""
+        sx, sy = self.screen_pos
+        sw, sh = self.screen_size
+        crop = self.rgba.crop((sx, sy, sx + sw, sy + sh))
+        alpha = crop.getchannel("A").point(lambda a: 255 if a > 24 else 0)
+        bg = Image.new("RGBA", crop.size, (0, 0, 0, 255))
+        bg.alpha_composite(crop)
+        return bg.convert("RGB"), alpha.convert("1", dither=Image.Dither.NONE)
+
+
+# ---------------------------------------------------------------- device
+
+
+def _device_aspect(serial, binary):
+    folder = os.path.dirname(os.path.abspath(binary))
+    adb = os.path.join(folder, "adb")
+    if not os.path.isfile(adb):
+        adb = shutil.which("adb") or "adb"
+    try:
+        res = subprocess.run(
+            [adb, "-s", serial, "shell", "wm", "size"],
+            capture_output=True, text=True, timeout=5,
+        )
+        matches = re.findall(r"(?:Override|Physical) size:\s*(\d+)x(\d+)", res.stdout)
+        if matches:
+            w, h = map(int, matches[-1])
+            if w > 0 and h > 0:
+                return h / w
+    except Exception:
+        pass
+    return FALLBACK_ASPECT
+
+
+# ---------------------------------------------------------------- x11
+
+
+def _xdo(*args, timeout=10):
+    try:
+        return subprocess.run(["xdotool", *args], capture_output=True, text=True, timeout=timeout)
+    except Exception:
+        return None
+
+
+def _xdo_quiet(*args, timeout=10):
+    res = _xdo(*args, timeout=timeout)
+    return res.stdout.strip() if res else ""
+
+
+def _find_window(title, proc=None, timeout=12.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        out = _xdo_quiet("search", "--name", f"^{re.escape(title)}$")
+        if out:
+            return out.splitlines()[0]
+        if proc is not None and proc.poll() is not None:
+            return None
+        time.sleep(0.15)
+    return None
+
+
+def _wm_frame_id(widget):
+    try:
+        return int(widget.wm_frame(), 16)
+    except Exception:
+        return 0
+
+
+def _client_id(widget):
+    """The WM client window, skipping Tk's inner window and any WM frame."""
+    from Xlib import display
+
+    d = display.Display()
+    try:
+        root_id = d.screen().root.id
+        wm_frame = _wm_frame_id(widget)
+        win = d.create_resource_object("window", widget.winfo_id())
+        while True:
+            parent = win.query_tree().parent
+            if parent is None or parent.id == root_id or parent.id == wm_frame:
+                return win.id
+            win = parent
+    finally:
+        d.close()
+
+
+def _toplevel_ids(widget):
+    """The Tk content window and the WM client window that carries it."""
+    inner = widget.winfo_id()
+    client = _client_id(widget)
+    return [inner] if client == inner else [inner, client]
+
+
+def _shape_window(wid, bounding, input_mask=None):
+    from Xlib import display
+    from Xlib.ext import shape
+
+    d = display.Display()
+    try:
+        win = d.create_resource_object("window", wid)
+        for kind, mask in ((shape.SK.Bounding, bounding), (shape.SK.Input, input_mask)):
+            if mask is None:
+                continue
+            pixmap = win.create_pixmap(mask.width, mask.height, 1)
+            gc = pixmap.create_gc(foreground=1, background=0)
+            pixmap.put_pil_image(gc, 0, 0, mask)
+            win.shape_mask(shape.SO.Set, kind, 0, 0, pixmap)
+        d.sync()
+    finally:
+        d.close()
+
+
+def _shape_main(widget, bounding, input_mask):
+    for wid in _toplevel_ids(widget):
+        _shape_window(wid, bounding, input_mask)
+
+
+def _reparent(wid, parent, width, height):
+    from Xlib import X, display
+
+    d = display.Display()
+    try:
+        src = d.create_resource_object("window", int(wid))
+        dst = d.create_resource_object("window", parent.winfo_id())
+        src.reparent(dst, 0, 0)
+        src.configure(x=0, y=0, width=width, height=height, stack_mode=X.Above)
+        src.map()
+        d.sync()
+    finally:
+        d.close()
+
+
+def _window_geometry(wid):
+    from Xlib import display
+
+    d = display.Display()
+    try:
+        win = d.create_resource_object("window", int(wid))
+        g = win.get_geometry()
+        return g.x, g.y, g.width, g.height
+    except Exception:
+        return None
+    finally:
+        d.close()
+
+
+def _move_resize_window(wid, x, y, width=None, height=None):
+    from Xlib import display
+
+    d = display.Display()
+    try:
+        win = d.create_resource_object("window", int(wid))
+        kwargs = {"x": int(x), "y": int(y)}
+        if width is not None:
+            kwargs["width"] = int(width)
+        if height is not None:
+            kwargs["height"] = int(height)
+        win.configure(**kwargs)
+        d.sync()
+    finally:
+        d.close()
+
+
+def _raise_window(wid):
+    from Xlib import X, display
+
+    d = display.Display()
+    try:
+        win = d.create_resource_object("window", int(wid))
+        win.configure(stack_mode=X.Above)
+        d.sync()
+    finally:
+        d.close()
+
+
+def _undecorate(widget):
+    """Ask the WM to drop the titlebar while keeping a normal managed window."""
+    from Xlib import display
+
+    d = display.Display()
+    try:
+        win = d.create_resource_object("window", _client_id(widget))
+        atom = d.intern_atom("_MOTIF_WM_HINTS")
+        # flags=DECORATIONS, decorations=0
+        win.change_property(atom, atom, 32, [2, 0, 0, 0, 0])
+        d.sync()
+    finally:
+        d.close()
+
+
+def _remap_window(widget):
+    """Unmap/map so the WM re-reads the decoration hints."""
+    from Xlib import display
+
+    d = display.Display()
+    try:
+        win = d.create_resource_object("window", _client_id(widget))
+        win.unmap()
+        d.sync()
+        time.sleep(0.05)
+        win.map()
+        d.sync()
+        time.sleep(0.15)
+    finally:
+        d.close()
+
+
+def _raise_toplevel(widget):
+    from Xlib import X, display
+
+    d = display.Display()
+    try:
+        win = d.create_resource_object("window", _client_id(widget))
+        win.configure(stack_mode=X.Above)
+        d.sync()
+    finally:
+        d.close()
+
+
+# ---------------------------------------------------------------- audio
+
+
+def _audio_cache_path(serial):
+    return os.path.join(STATE, f"audio-{serial}.json")
+
+
+def _read_audio_cache(serial):
+    try:
+        with open(_audio_cache_path(serial)) as fh:
+            d = json.load(fh)
+        return str(d.get("name")), list(d.get("flags") or [])
+    except Exception:
+        return None, None
+
+
+def _write_audio_cache(serial, name, flags):
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        with open(_audio_cache_path(serial), "w") as fh:
+            json.dump({"name": name, "flags": flags}, fh)
+    except Exception:
+        pass
+
+
+def _audio_candidates(serial, enable):
+    if not enable:
+        return [("none", ["--no-audio"])]
+    cached_name, cached_flags = _read_audio_cache(serial)
+    tries = []
+    if cached_flags is not None:
+        tries.append((cached_name or "cached", cached_flags))
+    tries.extend(AUDIO_TRIES)
+    seen = set()
+    out = []
+    for name, flags in tries:
+        key = tuple(flags)
+        if key not in seen:
+            seen.add(key)
+            out.append((name, flags))
+    return out
+
+
+def _launch_scrcpy(binary, serial, art, title, max_size, fps, audio):
+    env = os.environ.copy()
+    env["SDL_VIDEODRIVER"] = "x11"
+    folder = os.path.dirname(os.path.abspath(binary))
+    server = os.path.join(folder, "scrcpy-server")
+    if os.path.isfile(server):
+        env.setdefault("SCRCPY_SERVER_PATH", server)
+    adb = os.path.join(folder, "adb")
+    if os.path.isfile(adb):
+        env["PATH"] = folder + os.pathsep + env.get("PATH", "")
+
+    vw, vh = art.screen_size
+    os.makedirs(TMP, exist_ok=True)
+    log_path = os.path.join(TMP, "scrcpy-phone.log")
+    last_error = ""
+
+    for name, flags in _audio_candidates(serial, audio):
+        cmd = [
+            binary, "-s", serial,
+            "--window-title", title,
+            "--window-borderless",
+            "--window-x=0",
+            "--window-y=0",
+            f"--window-width={vw}",
+            f"--window-height={vh}",
+            f"--max-size={max_size}",
+            f"--max-fps={fps}",
+            "--audio-buffer=50",
+            "--no-window-aspect-ratio-lock",
+            "--render-fit=stretched",
+            "--hwdec=disabled",
+            *flags,
+        ]
+        logf = open(log_path, "w")
+        proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, env=env)
+        print(f"[phone] scrcpy audio={name} pid={proc.pid} log={log_path}", flush=True)
+        wid = _find_window(title, proc, timeout=12.0)
+        if wid:
+            _write_audio_cache(serial, name, flags)
+            return proc, wid, name, logf
+        last_error = f"scrcpy exited with code {proc.poll()}"
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        logf.close()
+    raise RuntimeError("could not start scrcpy (" + last_error + f"); see {log_path}")
+
+
+# ---------------------------------------------------------------- mirror
+
+
+class FramedMirror:
+    def __init__(self, root, serial, binary, frame=DEFAULT_FRAME, height=None,
+                 max_size=1152, fps=60, audio=True):
+        self.root = root
+        self.serial = serial
+        self.proc = None
+        self.logf = None
+        self.scrcpy_wid = None
+        self.alive = False
+
+        root.withdraw()
+        screen_w = root.winfo_screenwidth()
+        screen_h = root.winfo_screenheight()
+        if not height:
+            height = min(int(screen_h * 0.90), 1180)
+
+        aspect = _device_aspect(serial, binary)
+        self.art = FrameArt(frame, height, screen_aspect=aspect)
+        fw, fh = self.art.width, self.art.height
+        fx = max(0, (screen_w - fw) // 2)
+        fy = max(0, (screen_h - fh) // 2)
+        sx, sy = self.art.screen_pos
+        sw, sh = self.art.screen_size
+
+        # One managed top-level: body canvas + video container + mask.  A
+        # normal window (not a splash) appears in Alt-Tab/Overview; Motif hints
+        # below remove the titlebar so the phone art stays clean.
+        root.title("Android Mirror")
+        root.configure(bg="#000000")
+        root.geometry(f"{fw}x{fh}+{fx}+{fy}")
+        root.resizable(False, False)
+        root.attributes("-topmost", True)
+
+        self.canvas = tk.Canvas(root, width=fw, height=fh, highlightthickness=0,
+                                bd=0, bg="#000000", cursor="fleur")
+        self.canvas.pack(fill="both", expand=True)
+        self.tkimg = ImageTk.PhotoImage(self.art.image())
+        self.canvas.create_image(0, 0, anchor="nw", image=self.tkimg)
+        self._drag = None
+        self.canvas.bind("<ButtonPress-1>", self._drag_start)
+        self.canvas.bind("<B1-Motion>", self._drag_move)
+        self.canvas.bind("<ButtonRelease-1>", self._drag_end)
+        root.bind("<Control-q>", lambda e: self.close())
+        root.bind("<Escape>", lambda e: self.close())
+
+        self.holder = tk.Frame(root, bg="#000000", bd=0, highlightthickness=0,
+                               width=sw, height=sh)
+        self.holder.place(x=sx, y=sy, width=sw, height=sh)
+
+        overlay_img, overlay_mask = self.art.overlay()
+        self.overlay = tk.Canvas(root, width=sw, height=sh, bd=0,
+                                 highlightthickness=0, bg="#000000")
+        self.overlay.place(x=sx, y=sy, width=sw, height=sh)
+        self.overlay_tk = ImageTk.PhotoImage(overlay_img)
+        self.overlay.create_image(0, 0, anchor="nw", image=self.overlay_tk)
+        self.overlay_mask = overlay_mask
+
+        root.update_idletasks()
+        root.deiconify()
+        root.update()
+        _undecorate(root)
+        _remap_window(root)
+        root.update()
+        _raise_window(self.overlay.winfo_id())
+        fx = root.winfo_rootx()
+        fy = root.winfo_rooty()
+
+        tag = f"scrcpy-frame-{serial}-{os.getpid()}"
+        self.proc, self.scrcpy_wid, audio_name, self.logf = _launch_scrcpy(
+            binary, serial, self.art, tag, max_size, fps, audio
+        )
+        print(f"[phone] mirror running (audio={audio_name}) window={self.scrcpy_wid}", flush=True)
+
+        _reparent(self.scrcpy_wid, self.holder, sw, sh)
+        _move_resize_window(self.scrcpy_wid, 0, 0, sw, sh)
+        print(f"[phone] glued at frame ({fx},{fy}) {fw}x{fh}; "
+              f"screen ({sx},{sy}) {sw}x{sh}", flush=True)
+
+        try:
+            _shape_main(root, self.art.shape_mask(), self.art.input_mask())
+        except Exception as exc:
+            print(f"[phone] frame shape failed: {exc}", flush=True)
+        try:
+            from PIL import Image as _Image
+            empty = _Image.new("1", (sw, sh), 0)
+            _shape_window(self.overlay.winfo_id(), self.overlay_mask, empty)
+        except Exception as exc:
+            print(f"[phone] overlay shape failed: {exc}", flush=True)
+
+        _raise_toplevel(root)
+        self._focus_scrcpy()
+
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self.alive = True
+        self._glue_left = 20
+        root.after(150, self._enforce_glue)
+        root.after(700, self._keep_above)
+        root.after(500, self._poll)
+
+    # -- actions
+
+    def _drag_start(self, event):
+        self._drag = (
+            event.x_root,
+            event.y_root,
+            self.root.winfo_rootx(),
+            self.root.winfo_rooty(),
+        )
+        return "break"
+
+    def _drag_move(self, event):
+        if self._drag is None:
+            return "break"
+        px, py, wx, wy = self._drag
+        nx = wx + event.x_root - px
+        ny = wy + event.y_root - py
+        # Keep most of the frame reachable even when dragged to an edge.
+        nx = max(60 - self.art.width, min(nx, self.root.winfo_screenwidth() - 60))
+        ny = max(0, min(ny, self.root.winfo_screenheight() - 60))
+        self.root.geometry(f"+{nx}+{ny}")
+        return "break"
+
+    def _drag_end(self, _event):
+        if self._drag is not None:
+            self._drag = None
+            self._focus_scrcpy()
+        return "break"
+
+    def _focus_scrcpy(self):
+        if self.scrcpy_wid:
+            _xdo("windowfocus", str(self.scrcpy_wid))
+
+    def _enforce_glue(self):
+        if not self.alive:
+            return
+        try:
+            sw, sh = self.art.screen_size
+            g = _window_geometry(self.scrcpy_wid)
+            if g != (0, 0, sw, sh):
+                _move_resize_window(self.scrcpy_wid, 0, 0, sw, sh)
+        except Exception:
+            pass
+        self._glue_left -= 1
+        if self._glue_left > 0:
+            self.root.after(150, self._enforce_glue)
+
+    def _keep_above(self):
+        if not self.alive:
+            return
+        try:
+            sw, sh = self.art.screen_size
+            g = _window_geometry(self.scrcpy_wid)
+            if g != (0, 0, sw, sh):
+                _move_resize_window(self.scrcpy_wid, 0, 0, sw, sh)
+            _raise_window(self.overlay.winfo_id())
+        except Exception:
+            pass
+        self.root.after(1500, self._keep_above)
+
+    def _poll(self):
+        if not self.alive:
+            return
+        if self.proc.poll() is not None:
+            print(f"[phone] scrcpy exited ({self.proc.returncode})", flush=True)
+            self.close()
+            return
+        self.root.after(500, self._poll)
+
+    def close(self):
+        if not self.alive:
+            return
+        self.alive = False
+        try:
+            if self.proc and self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=4)
+                except Exception:
+                    self.proc.kill()
+        except Exception:
+            pass
+        try:
+            if self.logf:
+                self.logf.close()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+
+def run(serial, binary, frame=DEFAULT_FRAME, height=None, max_size=1152, fps=60, audio=True):
+    root = tk.Tk(className="scrcx")
+    mirror = None
+    try:
+        try:
+            mirror = FramedMirror(root, serial, binary, frame=frame, height=height,
+                                  max_size=max_size, fps=fps, audio=audio)
+        except Exception as exc:
+            traceback.print_exc()
+            root.deiconify()
+            messagebox.showerror("scrcpy framed mirror", str(exc))
+            return 1
+
+        def stop(_signum, _frame):
+            if mirror is not None:
+                root.after(0, mirror.close)
+
+        signal.signal(signal.SIGINT, stop)
+        signal.signal(signal.SIGTERM, stop)
+        root.mainloop()
+    finally:
+        if mirror is not None and mirror.alive:
+            mirror.close()
+        try:
+            root.destroy()
+        except Exception:
+            pass
+    return 0

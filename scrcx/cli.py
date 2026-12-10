@@ -1,4 +1,5 @@
 import argparse
+import glob
 import json
 import os
 import shlex
@@ -426,14 +427,31 @@ def cmd_desktop(args):
 
 
 def find_scrcpy_binary():
+    env = os.environ.get("SCRCX_SCRCPY")
+    if env and os.path.isfile(env) and os.access(env, os.X_OK):
+        return os.path.abspath(env)
     here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(here)
+    parent = os.path.dirname(root)
+    wrapper = os.path.join(root, "bin", "scrcpy")
+    # Release bundles next to this project. If a combined `scrcpy` wrapper
+    # replaced the stock binary, the real one is kept as `scrcpy-real`.
+    releases = []
+    for pattern in ("scrcpy-real", "scrcpy"):
+        releases.extend(sorted(glob.glob(os.path.join(parent, "scrcpy-*", pattern)), reverse=True))
     for cand in (
+        *releases,
         os.path.join(here, "..", "..", "scrcpy", "build-test", "app", "scrcpy"),
+        os.path.join(here, "..", "..", "scrcpy", "build", "app", "scrcpy"),
         shutil.which("scrcpy") or None,
+        "/usr/local/bin/scrcpy",
         "/usr/bin/scrcpy",
     ):
-        if cand and os.path.exists(cand):
-            return os.path.abspath(cand)
+        if not cand or not os.path.isfile(cand) or not os.access(cand, os.X_OK):
+            continue
+        if os.path.realpath(cand) == os.path.realpath(wrapper):
+            continue
+        return os.path.abspath(cand)
     return None
 
 
@@ -547,14 +565,16 @@ def cmd_ui(args):
     out(res)
 
 
-def cmd_connect(args):
-    serial = resolve_serial(args)
+def start_session(serial, *, server_jar=None, ring_seconds=300, ring_fps=5,
+                  ring_width=640, max_size=1280, live_fps=30):
+    """Return (state, started) for a usable daemon, restarting a stale one."""
     state = adb.read_state(serial)
     if state:
-        broken = (not state.get("bound")) or state.get("info", {}).get("video_error")
-        if not broken:
-            out({"ok": True, "note": "session already running", "state": state})
-            return
+        info = state.get("info") or {}
+        broken = (not state.get("bound")) or info.get("video_error")
+        old_live = int(info.get("live_fps") or 0)
+        if not broken and (not live_fps or old_live >= live_fps):
+            return state, False
         try:
             os.kill(state["pid"], 15)
         except Exception:
@@ -568,22 +588,32 @@ def cmd_connect(args):
             os.kill(state["pid"], 9)
         except Exception:
             pass
-    cmd = [sys.executable, "-m", "scrcx.daemon", "--serial", serial, "--port", str(adb.free_port())]
-    if args.server_jar:
-        cmd += ["--server-jar", args.server_jar]
-    cmd += ["--ring-seconds", str(args.ring_seconds), "--ring-fps", str(args.ring_fps), "--ring-width", str(args.ring_width), "--max-size", str(args.max_size)]
+        try:
+            os.remove(adb.state_path(serial))
+        except Exception:
+            pass
+
+    cmd = [sys.executable, "-m", "scrcx.daemon", "--serial", serial,
+           "--port", str(adb.free_port()),
+           "--ring-seconds", str(ring_seconds),
+           "--ring-fps", str(ring_fps),
+           "--ring-width", str(ring_width),
+           "--max-size", str(max_size),
+           "--live-fps", str(live_fps)]
+    if server_jar:
+        cmd += ["--server-jar", server_jar]
     os.makedirs(adb.STATE_DIR, exist_ok=True)
     log_path = os.path.join(adb.STATE_DIR, f"daemon-{serial}.log")
     logf = open(log_path, "ab")
     env = dict(os.environ)
     env["PYTHONPATH"] = PROJ
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True, env=env)
-    deadline = time.time() + 15
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
+                            start_new_session=True, env=env)
+    deadline = time.time() + 20
     while time.time() < deadline:
         state = adb.read_state(serial)
         if state:
-            out({"ok": True, "pid": proc.pid, "daemon_log": log_path, "state": state})
-            return
+            return state, True
         if proc.poll() is not None:
             tail = ""
             try:
@@ -591,10 +621,42 @@ def cmd_connect(args):
                     tail = fh.read()[-600:].decode("utf-8", "replace")
             except Exception:
                 pass
-            out({"ok": False, "error": "daemon exited", "daemon_log_tail": tail})
-            return
+            raise RuntimeError("daemon exited: " + tail)
         time.sleep(0.25)
-    out({"ok": False, "error": "timed out waiting for daemon"})
+    raise RuntimeError("timed out waiting for daemon")
+
+
+def cmd_connect(args):
+    serial = resolve_serial(args)
+    state, started = start_session(
+        serial,
+        server_jar=args.server_jar,
+        ring_seconds=args.ring_seconds,
+        ring_fps=args.ring_fps,
+        ring_width=args.ring_width,
+        max_size=args.max_size,
+        live_fps=args.live_fps,
+    )
+    res = {"ok": True}
+    if started:
+        res.update({"pid": state["pid"],
+                    "daemon_log": os.path.join(adb.STATE_DIR, f"daemon-{serial}.log"),
+                    "state": state})
+    else:
+        res.update({"note": "session already running", "state": state})
+    out(res)
+
+
+def cmd_phone(args):
+    serial = resolve_serial(args)
+    binary = find_scrcpy_binary()
+    if not binary:
+        raise RuntimeError("scrcpy binary not found; put scrcpy-real in the release folder")
+    from .phone import run
+    rc = run(serial, binary, frame=args.frame, height=args.height,
+             max_size=args.max_size, fps=args.fps, audio=not args.no_audio)
+    if rc:
+        sys.exit(rc)
 
 
 def cmd_status(args):
@@ -1061,6 +1123,7 @@ def main(argv=None):
     q.add_argument("--ring-seconds", type=int, default=300)
     q.add_argument("--ring-fps", type=int, default=5)
     q.add_argument("--ring-width", type=int, default=640)
+    q.add_argument("--live-fps", type=int, default=30)
     q.add_argument("--max-size", type=int, default=1280)
     q.add_argument("--server-jar", default=None)
     q.set_defaults(fn=cmd_connect)
@@ -1174,6 +1237,15 @@ def main(argv=None):
     q.add_argument("--serial", default=None)
     q.add_argument("flags", nargs=argparse.REMAINDER, help="all remaining args go to real scrcpy (first one may need --)")
     q.set_defaults(fn=cmd_mirror)
+
+    q = sub.add_parser("phone", help="framed live mirror window (AVD device art)")
+    q.add_argument("--frame", default="pixel_9", help="frame under scrcx/frames: pixel_9 (default), pixel_8, pixel_3a")
+    q.add_argument("--height", type=int, default=None, help="window/frame height in pixels (default: 90%% of screen)")
+    q.add_argument("--max-size", type=int, default=1152, help="device capture max dimension")
+    q.add_argument("--fps", type=int, default=60, help="capture fps cap")
+    q.add_argument("--no-audio", action="store_true", help="mute; default is scrcpy audio on PC speakers")
+    q.add_argument("--serial", default=None)
+    q.set_defaults(fn=cmd_phone)
 
     q = sub.add_parser("record-video")
     q.add_argument("out", help="destination .mp4/.mkv")

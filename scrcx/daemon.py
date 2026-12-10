@@ -42,7 +42,7 @@ class Session:
     def __init__(self, serial, args):
         self.serial = serial
         self.jar = args.server_jar
-        self.ring = FrameRing(fps=args.ring_fps, width=args.ring_width, max_age=args.ring_seconds)
+        self.ring = FrameRing(fps=args.ring_fps, width=args.ring_width, max_age=args.ring_seconds, live_fps=args.live_fps)
         self.started = time.time()
         self.proc = adb.ServerProcess(
             serial,
@@ -82,6 +82,7 @@ class Session:
             "codec": self.video.codec,
             "screen": [self.video.width, self.video.height],
             "fps_buffer": self.ring.fps,
+            "live_fps": self.ring.live_fps,
             "ring_seconds": self.ring.max_age,
             "ring_size": self.ring.size(),
             "ring_range": None if not span[0] else [round(span[1] - span[0], 1), span[0], span[1]],
@@ -292,16 +293,16 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             while not s.stopping.is_set():
                 frame = s.ring.newest()
-                if frame and frame != last:
-                    last = frame
+                if frame and frame[0] != last:
+                    last = frame[0]
                     data = frame[1]
                     self.wfile.write(b"--jpgframe\r\n")
                     self.wfile.write(b"Content-Type: image/jpeg\r\n")
-                    self.wfile.write("Content-Length: %d\r\n\r\n" % len(data))
+                    self.wfile.write(("Content-Length: %d\r\n\r\n" % len(data)).encode())
                     self.wfile.write(data)
                     self.wfile.write(b"\r\n")
                     self.wfile.flush()
-                time.sleep(0.08)
+                time.sleep(0.008)
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
             pass
 
@@ -583,6 +584,7 @@ def parse_args():
     p.add_argument("--ring-fps", type=int, default=5)
     p.add_argument("--ring-width", type=int, default=640)
     p.add_argument("--ring-seconds", type=int, default=DEFAULT_RING_SECONDS)
+    p.add_argument("--live-fps", type=int, default=30)
     p.add_argument("--max-size", type=int, default=1280)
     p.add_argument("--max-fps", type=int, default=0)
     p.add_argument("--bit-rate", default=None)
