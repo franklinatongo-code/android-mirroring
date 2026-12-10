@@ -554,6 +554,7 @@ class FramedMirror:
         self._drag = None
         self._resize_handle = None
         self._resize_start_geom = None
+        self._mode = "auto"  # auto, resize, drag
         self.canvas.bind("<ButtonPress-1>", self._on_press)
         self.canvas.bind("<B1-Motion>", self._on_motion)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
@@ -562,6 +563,14 @@ class FramedMirror:
         root.bind("<Control-q>", lambda e: self.close())
         root.bind("<Escape>", lambda e: self.close())
         root.bind("<Configure>", self._on_configure)
+        # Keyboard shortcuts
+        root.bind("<KeyPress-r>", lambda e: self._set_mode("resize"))
+        root.bind("<KeyRelease-r>", lambda e: self._set_mode("auto"))
+        root.bind("<KeyPress-d>", lambda e: self._set_mode("drag"))
+        root.bind("<KeyRelease-d>", lambda e: self._set_mode("auto"))
+        root.bind("<KeyPress-h>", lambda e: self._toggle_handles())
+        root.bind("<KeyPress-R>", lambda e: self._reset_size())
+        root.focus_set()
 
         # Video holder - will be scaled with frame
         self.holder = tk.Frame(root, bg="#000000", bd=0, highlightthickness=0)
@@ -670,7 +679,7 @@ class FramedMirror:
 
     def _create_handles(self):
         """Create invisible resize handles on all edges and corners."""
-        handle_size = 8
+        handle_size = 16  # Larger hit area
         handles = {
             'nw': (0, 0, 'top_left_corner'),
             'ne': (1, 0, 'top_right_corner'),
@@ -693,7 +702,7 @@ class FramedMirror:
         """Position handles at window edges."""
         w = self.root.winfo_width()
         h = self.root.winfo_height()
-        hs = 8
+        hs = 16
         positions = {
             'nw': (0, 0),
             'ne': (w - hs, 0),
@@ -724,7 +733,7 @@ class FramedMirror:
         """Show handles when mouse near edge."""
         w = self.canvas.winfo_width()
         h = self.canvas.winfo_height()
-        margin = 12
+        margin = 20  # Larger hover area
         near_edge = (event.x <= margin or event.x >= w - margin or
                      event.y <= margin or event.y >= h - margin)
         if near_edge:
@@ -736,11 +745,57 @@ class FramedMirror:
         self._hide_handles()
 
     def _on_press(self, event):
-        """Unified press handler - drag or resize."""
+        """Unified press handler - drag or resize.
+        - Click near edge (20px) → resize
+        - Hold Shift + click anywhere → resize from nearest edge
+        - Click center → drag window
+        - Hold Alt + click anywhere → drag window
+        - Hold R key → resize mode
+        - Hold D key → drag mode
+        """
         w = self.canvas.winfo_width()
         h = self.canvas.winfo_height()
-        margin = 12
-        # Check if clicking on resize handle area
+        margin = 20
+
+        # Check for keyboard modifiers
+        shift = bool(event.state & 0x0001)  # Shift key
+        alt = bool(event.state & 0x0008)    # Alt key (Mod1)
+
+        # Mode-based behavior (R/D keys)
+        if self._mode == "resize":
+            self._resize_handle = self._nearest_edge(event.x, event.y, w, h, margin)
+            self._resize_start_geom = (
+                self.root.winfo_rootx(), self.root.winfo_rooty(),
+                self.root.winfo_width(), self.root.winfo_height()
+            )
+            self._resize_press = (event.x_root, event.y_root)
+            self._show_handles()
+            return "break"
+        elif self._mode == "drag":
+            self._resize_handle = None
+            self._drag = (event.x_root, event.y_root,
+                          self.root.winfo_rootx(), self.root.winfo_rooty())
+            return "break"
+
+        # Alt + click = drag (like iPhone mirroring)
+        if alt:
+            self._resize_handle = None
+            self._drag = (event.x_root, event.y_root,
+                          self.root.winfo_rootx(), self.root.winfo_rooty())
+            return "break"
+
+        # Shift + click = resize from nearest edge
+        if shift:
+            self._resize_handle = self._nearest_edge(event.x, event.y, w, h, margin)
+            self._resize_start_geom = (
+                self.root.winfo_rootx(), self.root.winfo_rooty(),
+                self.root.winfo_width(), self.root.winfo_height()
+            )
+            self._resize_press = (event.x_root, event.y_root)
+            self._show_handles()
+            return "break"
+
+        # Normal: click near edge = resize, center = drag
         if event.x <= margin:
             if event.y <= margin: self._resize_handle = 'nw'
             elif event.y >= h - margin: self._resize_handle = 'sw'
@@ -762,7 +817,28 @@ class FramedMirror:
                 self.root.winfo_rootx(), self.root.winfo_rooty(),
                 self.root.winfo_width(), self.root.winfo_height()
             )
+            self._resize_press = (event.x_root, event.y_root)
         return "break"
+
+    def _nearest_edge(self, x, y, w, h, margin):
+        """Find nearest edge for Shift+click resize."""
+        dist_left = x
+        dist_right = w - x
+        dist_top = y
+        dist_bottom = h - y
+        min_dist = min(dist_left, dist_right, dist_top, dist_bottom)
+        if min_dist == dist_left:
+            if y <= margin: return 'nw'
+            elif y >= h - margin: return 'sw'
+            return 'w'
+        elif min_dist == dist_right:
+            if y <= margin: return 'ne'
+            elif y >= h - margin: return 'se'
+            return 'e'
+        elif min_dist == dist_top:
+            return 'n'
+        else:
+            return 's'
 
     def _on_motion(self, event):
         if self._resize_handle:
@@ -786,13 +862,12 @@ class FramedMirror:
             self.root.winfo_rootx(), self.root.winfo_rooty(),
             self.root.winfo_width(), self.root.winfo_height()
         )
+        self._resize_press = (event.x_root, event.y_root)
         return "break"
 
     def _resize_motion(self, event, handle):
         if not self._resize_start_geom:
             return "break"
-        if not hasattr(self, '_resize_press'):
-            self._resize_press = (event.x_root, event.y_root)
         x0, y0, w0, h0 = self._resize_start_geom
         prx, pry = self._resize_press
         dx = event.x_root - prx
@@ -816,13 +891,40 @@ class FramedMirror:
         else:
             nh = int(nw / target_ar)
         self.root.geometry(f"{nw}x{nh}+{nx}+{ny}")
+        # Show live resize dimensions
+        self._show_resize_indicator(nw, nh)
         return "break"
+
+    def _show_resize_indicator(self, w, h):
+        """Show a subtle tooltip with current dimensions during resize."""
+        if not hasattr(self, '_resize_tooltip'):
+            self._resize_tooltip = tk.Toplevel(self.root)
+            self._resize_tooltip.overrideredirect(True)
+            self._resize_tooltip.attributes("-topmost", True)
+            self._resize_tooltip.attributes("-alpha", 0.9)
+            self._resize_label = tk.Label(self._resize_tooltip, text="",
+                                          bg="#1a1a2e", fg="#00d4ff",
+                                          font=("SF Pro Display", 11, "bold"),
+                                          padx=12, pady=6,
+                                          relief="flat", bd=0)
+            self._resize_label.pack()
+        # Position near cursor
+        x = self.root.winfo_pointerx() + 20
+        y = self.root.winfo_pointery() + 20
+        self._resize_tooltip.geometry(f"+{x}+{y}")
+        self._resize_label.config(text=f"{w} × {h}")
+        self._resize_tooltip.deiconify()
+
+    def _hide_resize_indicator(self):
+        if hasattr(self, '_resize_tooltip') and self._resize_tooltip:
+            self._resize_tooltip.withdraw()
 
     def _resize_end(self, event):
         self._resize_handle = None
         self._resize_start_geom = None
         if hasattr(self, '_resize_press'):
             del self._resize_press
+        self._hide_resize_indicator()
         self._focus_scrcpy()
         return "break"
 
@@ -852,17 +954,47 @@ class FramedMirror:
             self._focus_scrcpy()
         return "break"
 
+    def _set_mode(self, mode):
+        """Set interaction mode: 'auto', 'resize', 'drag'."""
+        self._mode = mode
+        if mode == "resize":
+            self._show_handles()
+            self.canvas.config(cursor="crosshair")
+        elif mode == "drag":
+            self.canvas.config(cursor="fleur")
+            self._hide_handles()
+        else:
+            self.canvas.config(cursor="fleur")
+            self._hide_handles()
+
+    def _toggle_handles(self):
+        """Toggle handle visibility (H key)."""
+        if self._handles_visible:
+            self._hide_handles()
+        else:
+            self._show_handles()
+
+    def _reset_size(self):
+        """Reset to default phone size (Shift+R)."""
+        fw, fh = self.art.width, self.art.height
+        x = self.root.winfo_rootx()
+        y = self.root.winfo_rooty()
+        self.root.geometry(f"{fw}x{fh}+{x}+{y}")
+
     def _on_configure(self, event):
         """Handle window resize - debounced."""
         if event.widget is not self.root:
             return
         self._update_handles()
+        # Skip auto-resize during manual drag operations
+        if self._resize_handle or self._drag:
+            return
         if self._resize_job:
             self.root.after_cancel(self._resize_job)
         self._resize_job = self.root.after(50, self._apply_resize)
 
     def _apply_resize(self):
-        """Apply smooth resize with scaling."""
+        """Apply smooth resize with scaling (only for WM-initiated resizes)."""
         if not self.alive:
             return
         self._resize_job = None
