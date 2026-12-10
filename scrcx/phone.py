@@ -435,7 +435,7 @@ def _audio_candidates(serial, enable):
     return out
 
 
-def _launch_scrcpy(binary, serial, art, title, max_size, fps, audio, app_package=None, power_off_on_close=False):
+def _launch_scrcpy(binary, serial, art, title, max_size, fps, audio, app_package=None, power_off_on_close=False, flex_display=False):
     env = os.environ.copy()
     env["SDL_VIDEODRIVER"] = "x11"
     folder = os.path.dirname(os.path.abspath(binary))
@@ -446,6 +446,7 @@ def _launch_scrcpy(binary, serial, art, title, max_size, fps, audio, app_package
     if os.path.isfile(adb):
         env["PATH"] = folder + os.pathsep + env.get("PATH", "")
 
+    # Use phone screen size as the virtual display size (starts at phone size, resizable like rolling phones)
     vw, vh = art.screen_size
     os.makedirs(TMP, exist_ok=True)
     log_path = os.path.join(TMP, "scrcpy-phone.log")
@@ -458,8 +459,6 @@ def _launch_scrcpy(binary, serial, art, title, max_size, fps, audio, app_package
             "--window-borderless",
             "--window-x=0",
             "--window-y=0",
-            f"--window-width={vw}",
-            f"--window-height={vh}",
             f"--max-size={max_size}",
             f"--max-fps={fps}",
             "--audio-buffer=50",
@@ -468,6 +467,9 @@ def _launch_scrcpy(binary, serial, art, title, max_size, fps, audio, app_package
             "--hwdec=disabled",
             *flags,
         ]
+        # Always use flex-display with phone-size virtual display
+        # This creates a separate display that starts at phone size but can be resized
+        cmd.extend(["--flex-display", f"--new-display={vw}x{vh}"])
         if app_package:
             cmd.extend(["--start-app", app_package])
         if power_off_on_close:
@@ -475,7 +477,7 @@ def _launch_scrcpy(binary, serial, art, title, max_size, fps, audio, app_package
         logf = open(log_path, "w")
         proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL, env=env)
-        print(f"[phone] scrcpy audio={name} pid={proc.pid} log={log_path} app={app_package or 'mirror'}", flush=True)
+        print(f"[phone] scrcpy audio={name} pid={proc.pid} log={log_path} app={app_package or 'mirror'} flex_display={flex_display} display={vw}x{vh}", flush=True)
         wid = _find_window(title, proc, timeout=15.0)
         if wid:
             _write_audio_cache(serial, name, flags)
@@ -628,14 +630,15 @@ class FramedMirror:
         except Exception as e:
             print(f"[phone] WM_CLASS set failed: {e}", flush=True)
         _raise_window(self.overlay.winfo_id())
+        self._update_handles()
         fx = root.winfo_rootx()
         fy = root.winfo_rooty()
 
         tag = f"scrcpy-frame-{serial}-{os.getpid()}"
         self.proc, self.scrcpy_wid, audio_name, self.logf = _launch_scrcpy(
-            binary, serial, self.art, tag, max_size, fps, audio, self.app_package, self.power_off_on_close
+            binary, serial, self.art, tag, max_size, fps, audio, self.app_package, self.power_off_on_close, self.flex
         )
-        print(f"[phone] {'app' if self.app_package else 'mirror'} running (audio={audio_name}) window={self.scrcpy_wid}", flush=True)
+        print(f"[phone] {'app' if self.app_package else 'mirror'} running (audio={audio_name}) window={self.scrcpy_wid} flex_display={self.flex}", flush=True)
 
         _reparent(self.scrcpy_wid, self.holder, sw, sh)
         _move_resize_window(self.scrcpy_wid, 0, 0, sw, sh)
@@ -788,14 +791,9 @@ class FramedMirror:
     def _resize_motion(self, event, handle):
         if not self._resize_start_geom:
             return "break"
-        x0, y0, w0, h0 = self._resize_start_geom
-        dx = event.x_root - self.root.winfo_pointerx() + self.root.winfo_rootx()
-        dy = event.y_root - self.root.winfo_pointery() + self.root.winfo_rooty()
-        # Simpler: use pointer delta from start
-        px = self._resize_start_geom[0] + (event.x_root - self._drag[0]) if self._drag else x0
-        # Better: track from press
         if not hasattr(self, '_resize_press'):
             self._resize_press = (event.x_root, event.y_root)
+        x0, y0, w0, h0 = self._resize_start_geom
         prx, pry = self._resize_press
         dx = event.x_root - prx
         dy = event.y_root - pry
@@ -1027,3 +1025,33 @@ def run(serial, binary, frame=DEFAULT_FRAME, height=None, max_size=1152, fps=60,
         except Exception:
             pass
     return 0
+
+
+if __name__ == "__main__":
+    import sys
+    import argparse
+    parser = argparse.ArgumentParser(description="Framed scrcpy mirror")
+    parser.add_argument("serial", help="Device serial")
+    parser.add_argument("binary", help="Path to scrcpy-real binary")
+    parser.add_argument("--frame", default=DEFAULT_FRAME, help="Frame name (pixel_9, pixel_8, pixel_3a)")
+    parser.add_argument("--height", type=int, help="Window height in pixels")
+    parser.add_argument("--max-size", type=int, default=1152, help="Max size")
+    parser.add_argument("--fps", type=int, default=60, help="Max FPS")
+    parser.add_argument("--no-audio", action="store_true", help="Disable audio")
+    parser.add_argument("--flex", action="store_true", help="Enable flex display mode")
+    parser.add_argument("--app-package", help="App package to launch")
+    parser.add_argument("--power-off-on-close", action="store_true", help="Turn off screen on close")
+    args = parser.parse_args()
+
+    sys.exit(run(
+        serial=args.serial,
+        binary=args.binary,
+        frame=args.frame,
+        height=args.height,
+        max_size=args.max_size,
+        fps=args.fps,
+        audio=not args.no_audio,
+        flex=args.flex,
+        app_package=args.app_package,
+        power_off_on_close=args.power_off_on_close,
+    ))

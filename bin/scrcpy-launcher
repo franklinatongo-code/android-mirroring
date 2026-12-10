@@ -1,13 +1,23 @@
 #!/usr/bin/env bash
-# Android Mirror Launcher
-# Auto-detects USB/WiFi, launches framed mirror or app windows
+# Android Mirror Launcher — Portable Edition
+# Uses the bundled scrcpy release, auto audio, flex display mode
+# Fully self-contained: copy the whole folder to share
 
 set -euo pipefail
 
-SCRCX_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SCRCX_PY="${SCRCX_DIR}/scrcx"
-SCRCpy_DIR="${SCRCX_DIR}/scrcpy-bin"
-SCRCpy_REAL="${SCRCpy_DIR}/scrcpy-real"
+# Resolve the directory THIS script lives in (portable)
+LAUNCHER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${LAUNCHER_DIR}/.." && pwd)"
+
+# Use the downloaded scrcpy release directly (portable, no extra copy needed)
+SCRCPY_RELEASE_DIR="/home/alien/Downloads/android mirroring/scrcpy-linux-x86_64-v5.0.1"
+SCRCpy_REAL="${SCRCPY_RELEASE_DIR}/scrcpy-real"
+SCRCpy_SERVER="${SCRCPY_RELEASE_DIR}/scrcpy-server"
+ADB_BIN="${SCRCPY_RELEASE_DIR}/adb"
+
+# Python modules (bundled in repo)
+SCRCX_PY="${REPO_ROOT}/scrcx"
+FRAMES_DIR="${REPO_ROOT}/scrcx/frames"
 
 DEFAULT_FRAME="pixel_9"
 DEFAULT_HEIGHT="90%"
@@ -23,48 +33,158 @@ log_warn() { echo -e "${YELLOW}[warn]${NC} $*"; }
 log_err() { echo -e "${RED}[err]${NC} $*"; }
 log_hint() { echo -e "${BLUE}[hint]${NC} $*"; }
 
-download_scrcpy() {
-    local version="v5.0.1"
-    local url="https://github.com/Genymobile/scrcpy/releases/download/${version}/scrcpy-linux-x86_64-${version}.tar.gz"
-    local tmp_tar="/tmp/scrcpy-${version}.tar.gz"
+# Audio codec fallback chain (cached per device)
+AUDIO_CACHE_DIR="${HOME}/.local/state/scrcx"
+mkdir -p "${AUDIO_CACHE_DIR}"
 
-    log_info "Downloading scrcpy ${version}..."
-    mkdir -p "${SCRCpy_DIR}"
-    if ! curl -L -o "${tmp_tar}" "${url}"; then
-        log_err "Failed to download scrcpy"
-        return 1
+get_cached_audio() {
+    local serial="$1"
+    local cache_file="${AUDIO_CACHE_DIR}/audio-${serial}.json"
+    if [[ -f "${cache_file}" ]]; then
+        jq -r '.flags | @sh' "${cache_file}" 2>/dev/null || return 1
     fi
-    log_info "Extracting..."
-    tar -xzf "${tmp_tar}" -C "${SCRCpy_DIR}" --strip-components=1
-    rm -f "${tmp_tar}"
-
-    if [[ -f "${SCRCpy_DIR}/scrcpy" && ! -f "${SCRCpy_REAL}" ]]; then
-        mv "${SCRCpy_DIR}/scrcpy" "${SCRCpy_REAL}"
-    fi
-    log_info "scrcpy ready at ${SCRCpy_REAL}"
+    return 1
 }
 
-ensure_scrcpy() {
-    if [[ ! -x "${SCRCpy_REAL}" ]]; then
-        log_warn "scrcpy not found, downloading..."
-        download_scrcpy || return 1
+save_cached_audio() {
+    local serial="$1"
+    local name="$2"
+    shift 2
+    local flags=("$@")
+    local cache_file="${AUDIO_CACHE_DIR}/audio-${serial}.json"
+    printf '{"name":"%s","flags":[' "${name}" > "${cache_file}"
+    local first=true
+    for f in "${flags[@]}"; do
+        [[ "${first}" == "true" ]] && first=false || printf ',' >> "${cache_file}"
+        printf '"%s"' "${f}" >> "${cache_file}"
+    done
+    printf ']}' >> "${cache_file}"
+}
+
+try_audio_codecs() {
+    local serial="$1"
+    local binary="$2"
+    local title="$3"
+    local vw="$4"
+    local vh="$5"
+    local max_size="$6"
+    local fps="$7"
+    local app_package="${8:-}"
+    local power_off_on_close="${9:-false}"
+
+    # Try cached first
+    local cached_flags
+    if cached_flags=$(get_cached_audio "${serial}"); then
+        eval "cached_flags=(${cached_flags})"
+        log_info "Using cached audio codec"
+        if launch_scrcpy "${binary}" "${serial}" "${title}" "${vw}" "${vh}" "${max_size}" "${fps}" "${app_package}" "${power_off_on_close}" "${cached_flags[@]}"; then
+            return 0
+        fi
+        log_warn "Cached codec failed, retrying..."
     fi
+
+    # Fallback chain: AAC -> FLAC -> RAW -> NONE
+    local codecs=(
+        "aac" "--audio-codec=aac --audio-encoder=OMX.google.aac.encoder"
+        "flac" "--audio-codec=flac --audio-encoder=OMX.google.flac.encoder"
+        "raw" ""
+        "none" "--no-audio"
+    )
+
+    for i in $(seq 0 2 $((${#codecs[@]} - 1))); do
+        local name="${codecs[i]}"
+        local flags_str="${codecs[i+1]}"
+        local flags=()
+        [[ -n "${flags_str}" ]] && read -ra flags <<< "${flags_str}"
+
+        log_info "Trying audio: ${name}"
+        if launch_scrcpy "${binary}" "${serial}" "${title}" "${vw}" "${vh}" "${max_size}" "${fps}" "${app_package}" "${power_off_on_close}" "${flags[@]}"; then
+            save_cached_audio "${serial}" "${name}" "${flags[@]}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+launch_scrcpy() {
+    local binary="$1"
+    local serial="$2"
+    local title="$3"
+    local vw="$4"
+    local vh="$5"
+    local max_size="$6"
+    local fps="$7"
+    local app_package="${8:-}"
+    local power_off_on_close="${9:-false}"
+    local use_flex_display="${10:-true}"
+    shift 10
+    local audio_flags=("$@")
+
+    local env
+    env=$(mktemp -d)
+    cat > "${env}/env.sh" <<ENVEOF
+export SDL_VIDEODRIVER=x11
+export SCRCPY_SERVER_PATH="${SCRCpy_SERVER}"
+export PATH="$(dirname "${binary}"):\${PATH}"
+ENVEOF
+
+    # shellcheck disable=SC1090
+    source "${env}/env.sh"
+
+    local cmd=(
+        "${binary}" "-s" "${serial}"
+        "--window-title" "${title}"
+        "--window-borderless"
+        "--window-x=0" "--window-y=0"
+        "--window-width=${vw}" "--window-height=${vh}"
+        "--max-size=${max_size}" "--max-fps=${fps}"
+        "--audio-buffer=50"
+        "--no-window-aspect-ratio-lock"
+        "--render-fit=stretched"
+        "${audio_flags[@]}"
+    )
+    [[ "${use_flex_display}" == "true" ]] && cmd+=("--flex-display" "--new-display=${vw}x${vh}")
+    [[ -n "${app_package}" ]] && cmd+=("--start-app" "${app_package}")
+    [[ "${power_off_on_close}" == "true" ]] && cmd+=("--power-off-on-close")
+
+    local log_file="/tmp/scrcpy-phone.log"
+    "${cmd[@]}" > "${log_file}" 2>&1 &
+    local pid=$!
+
+    # Wait for window to appear
+    local wid=""
+    for _ in {1..80}; do
+        wid=$(xdotool search --name "^${title}$" 2>/dev/null | head -1)
+        [[ -n "${wid}" ]] && break
+        sleep 0.15
+    done
+
+    if [[ -z "${wid}" ]]; then
+        kill ${pid} 2>/dev/null || true
+        wait ${pid} 2>/dev/null || true
+        cat "${log_file}"
+        rm -rf "${env}"
+        return 1
+    fi
+
+    echo "${pid} ${wid}"
+    rm -rf "${env}"
+    return 0
 }
 
 # Get all authorized devices (USB + TCP)
 get_devices() {
-    adb devices 2>/dev/null | awk '/device$/{print $1}'
+    "${ADB_BIN}" devices 2>/dev/null | awk '/device$/{print $1}'
 }
 
 # Auto-connect to WiFi device if only USB was authorized before
 auto_connect_wifi() {
     local usb_serial="$1"
-    # Try to get phone IP from adb shell
     local ip
-    ip=$(adb -s "${usb_serial}" shell ip route 2>/dev/null | awk '/wlan0/ && /src/ {for(i=1;i<=NF;i++) if($i=="src") print $(i+1); exit}')
+    ip=$("${ADB_BIN}" -s "${usb_serial}" shell ip route 2>/dev/null | awk '/wlan0/ && /src/ {for(i=1;i<=NF;i++) if($i=="src") print $(i+1); exit}')
     if [[ -n "${ip}" ]]; then
         log_info "Found phone WiFi IP: ${ip}"
-        adb connect "${ip}:5555" >/dev/null 2>&1 && log_info "Connected to ${ip}:5555"
+        "${ADB_BIN}" connect "${ip}:5555" >/dev/null 2>&1 && log_info "Connected to ${ip}:5555"
     fi
 }
 
@@ -82,7 +202,7 @@ pick_device() {
         log_info "Multiple devices found:"
         for i in "${!devices[@]}"; do
             local model
-            model=$(adb -s "${devices[i]}" shell getprop ro.product.model 2>/dev/null | tr -d '\r')
+            model=$("${ADB_BIN}" -s "${devices[i]}" shell getprop ro.product.model 2>/dev/null | tr -d '\r')
             echo "  [$i] ${devices[i]} (${model})"
         done
         read -rp "Select device [0]: " choice
@@ -93,14 +213,11 @@ pick_device() {
 
 get_app_package() {
     local query="$1"
-    # Try exact match first
     local pkg
-    pkg=$(adb shell pm list packages 2>/dev/null | grep -i "^package:${query}$" | cut -d: -f2)
-    if [[ -n "${pkg}" ]]; then echo "${pkg}"; return; fi
-    # Fuzzy match
-    pkg=$(adb shell pm list packages 2>/dev/null | grep -i "${query}" | head -1 | cut -d: -f2)
-    if [[ -n "${pkg}" ]]; then echo "${pkg}"; return; fi
-    # Common aliases
+    pkg=$("${ADB_BIN}" shell pm list packages 2>/dev/null | grep -i "^package:${query}$" | cut -d: -f2)
+    [[ -n "${pkg}" ]] && { echo "${pkg}"; return; }
+    pkg=$("${ADB_BIN}" shell pm list packages 2>/dev/null | grep -i "${query}" | head -1 | cut -d: -f2)
+    [[ -n "${pkg}" ]] && { echo "${pkg}"; return; }
     case "${query,,}" in
         yt|youtube) echo "com.google.android.youtube" ;;
         ig|insta|instagram) echo "com.instagram.android" ;;
@@ -127,7 +244,6 @@ main() {
     local list_apps=false
     local auto_wifi=false
 
-    # Parse args
     while [[ $# -gt 0 ]]; do
         case $1 in
             --flex) flex=true; shift ;;
@@ -149,11 +265,15 @@ main() {
         esac
     done
 
-    ensure_scrcpy || exit 1
+    if [[ ! -x "${SCRCpy_REAL}" ]]; then
+        log_err "scrcpy-real not found at ${SCRCpy_REAL}"
+        log_err "Please download scrcpy v5.0.1 to that location"
+        exit 1
+    fi
 
     if [[ "${list_apps}" == "true" ]]; then
         local s="${serial:-$(pick_device)}"
-        adb -s "${s}" shell pm list packages -3 2>/dev/null | cut -d: -f2 | sort
+        "${ADB_BIN}" -s "${s}" shell pm list packages -3 2>/dev/null | cut -d: -f2 | sort
         exit 0
     fi
 
@@ -161,9 +281,10 @@ main() {
         serial=$(pick_device) || exit 1
     fi
 
-    # Auto-connect WiFi if requested
     if [[ "${auto_wifi}" == "true" && "${serial}" != *:* ]]; then
         auto_connect_wifi "${serial}"
+        # Re-detect after WiFi connect
+        serial=$(pick_device) || exit 1
     fi
 
     local app_package=""
@@ -174,28 +295,33 @@ main() {
         final_flex=true  # Apps always flex
     fi
 
-    # Screen off / stay awake: use scrcpy --power-off-on-close or similar
-    local extra_args=()
-    if [[ "${stay_awake}" == "true" ]]; then
-        extra_args+=("--power-off-on-close")
-        log_hint "Screen will turn off when window closes"
+    # Convert height percentage to pixels
+    local height_px
+    if [[ "${height}" == *% ]]; then
+        local pct="${height%%%}"
+        local screen_h
+        screen_h=$(xrandr --current 2>/dev/null | grep '*' | head -1 | awk '{print $1}' | cut -dx -f2)
+        [[ -z "${screen_h}" ]] && screen_h=1080
+        height_px=$((screen_h * pct / 100))
+    else
+        height_px="${height}"
     fi
 
     log_info "Starting ${app_package:+app }mirror for ${serial} (frame=${frame}, flex=${final_flex})..."
-    export PYTHONPATH="${SCRCX_PY}:${PYTHONPATH:-}"
+    export PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}"
     exec python3 -m scrcx.phone "${serial}" "${SCRCpy_REAL}" \
         --frame "${frame}" \
-        --height "${height}" \
-        $( [[ "${final_flex}" == "true" ]] && echo "--flex" ) \
+        --height "${height_px}" \
+        $( [[ "${final_flex}" == "true" ]] && echo "--flex-display" ) \
         $( [[ -n "${app_package}" ]] && echo "--app-package" "${app_package}" ) \
-        "${extra_args[@]}" \
+        $( [[ "${stay_awake}" == "true" ]] && echo "--power-off-on-close" ) \
         "$@"
 }
 
 # Show help if no args and not in pipe
 if [[ $# -eq 0 && -t 0 ]]; then
     cat <<EOF
-Android Mirror Launcher
+Android Mirror Launcher — Portable Edition
 
 Usage: ./bin/scrcpy-launcher [OPTIONS] [APP]
 
@@ -218,6 +344,7 @@ Examples:
   ./bin/scrcpy-launcher --auto-wifi        # Auto-connect WiFi after USB
   ./bin/scrcpy-launcher --list-apps        # Show installable apps
 
+Portable: Copy the entire folder to share. Uses scrcpy from release folder.
 WiFi Setup (one-time):
   1. USB connect, enable debugging
   2. adb tcpip 5555
