@@ -522,6 +522,7 @@ class FramedMirror:
 
         aspect = _device_aspect(serial, binary)
         self.art = FrameArt(frame, height, screen_aspect=aspect)
+        self._original_frame = frame
         fw, fh = self.art.width, self.art.height
         fx = max(0, (screen_w - fw) // 2)
         fy = max(0, (screen_h - fh) // 2)
@@ -649,8 +650,9 @@ class FramedMirror:
         )
         print(f"[phone] {'app' if self.app_package else 'mirror'} running (audio={audio_name}) window={self.scrcpy_wid} flex_display={self.flex}", flush=True)
 
-        _reparent(self.scrcpy_wid, self.holder, sw, sh)
-        _move_resize_window(self.scrcpy_wid, 0, 0, sw, sh)
+        # Position scrcpy window at screen area (glued, not reparented)
+        # This keeps scrcpy as top-level so --flex-display works
+        self._position_scrcpy(fx + sx, fy + sy, sw, sh)
         print(f"[phone] glued at frame ({fx},{fy}) {fw}x{fh}; "
               f"screen ({sx},{sy}) {sw}x{sh}", flush=True)
 
@@ -670,10 +672,23 @@ class FramedMirror:
 
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.alive = True
-        self._glue_left = 20
-        root.after(150, self._enforce_glue)
-        root.after(700, self._keep_above)
-        root.after(500, self._poll)
+        # Don't enforce glue - let scrcpy be top-level for flex display
+        # Just keep frame on top and sync scrcpy size on frame resize
+        root.after(500, self._sync_scrcpy)
+
+    def _sync_scrcpy(self):
+        """Sync scrcpy window size/position to frame's screen area."""
+        if not self.alive or not self.scrcpy_wid:
+            return
+        try:
+            fx = self.root.winfo_rootx()
+            fy = self.root.winfo_rooty()
+            sx, sy = self.art.screen_pos
+            sw, sh = self.art.screen_size
+            self._position_scrcpy(fx + sx, fy + sy, sw, sh)
+        except Exception:
+            pass
+        self.root.after(500, self._sync_scrcpy)
 
     # -- actions
 
@@ -1002,6 +1017,7 @@ class FramedMirror:
         nh = self.root.winfo_height()
         if nw <= 1 or nh <= 1:
             return
+        
         # Compute scale factor
         scale_w = nw / self.art.width
         scale_h = nh / self.art.height
@@ -1010,11 +1026,12 @@ class FramedMirror:
         if abs(scale - self._last_scale) < 0.02:
             return
         self._last_scale = scale
-        # Recompute frame art at new height
+        
+        # Recompute frame art at new height - scales naturally from phone to tablet proportions
         try:
             new_h = int(self.art.height * scale)
             aspect = _device_aspect(self.serial, self.binary)
-            self.art = FrameArt(self.art.name, new_h, screen_aspect=aspect)
+            self.art = FrameArt(self._original_frame, new_h, screen_aspect=aspect)
             # Update canvas
             self.tkimg = ImageTk.PhotoImage(self.art.image())
             self.canvas.itemconfig(self.frame_item, image=self.tkimg)
@@ -1034,9 +1051,12 @@ class FramedMirror:
             from PIL import Image as _Image
             empty = _Image.new("1", (sw, sh), 0)
             _shape_window(self.overlay.winfo_id(), self.overlay_mask, empty)
-            # Resize scrcpy child
+            # Resize scrcpy window at screen position - triggers flex display
             if self.scrcpy_wid:
-                _move_resize_window(self.scrcpy_wid, 0, 0, sw, sh)
+                fx = self.root.winfo_rootx()
+                fy = self.root.winfo_rooty()
+                print(f"[phone] Resizing scrcpy to {sw}x{sh} at ({fx+sx},{fy+sy})", flush=True)
+                self._position_scrcpy(fx + sx, fy + sy, sw, sh)
         except Exception as exc:
             print(f"[phone] flex resize failed: {exc}", flush=True)
 
@@ -1044,32 +1064,16 @@ class FramedMirror:
         if self.scrcpy_wid:
             _xdo("windowfocus", str(self.scrcpy_wid))
 
-    def _enforce_glue(self):
-        if not self.alive:
+    def _position_scrcpy(self, x, y, w, h):
+        """Position scrcpy window at screen coordinates (glued to frame)."""
+        if not self.scrcpy_wid:
             return
         try:
-            sw, sh = self.art.screen_size
-            g = _window_geometry(self.scrcpy_wid)
-            if g != (0, 0, sw, sh):
-                _move_resize_window(self.scrcpy_wid, 0, 0, sw, sh)
-        except Exception:
-            pass
-        self._glue_left -= 1
-        if self._glue_left > 0:
-            self.root.after(150, self._enforce_glue)
+            _move_resize_window(self.scrcpy_wid, x, y, w, h)
+        except Exception as e:
+            print(f"[phone] position scrcpy failed: {e}", flush=True)
 
-    def _keep_above(self):
-        if not self.alive:
-            return
-        try:
-            sw, sh = self.art.screen_size
-            g = _window_geometry(self.scrcpy_wid)
-            if g != (0, 0, sw, sh):
-                _move_resize_window(self.scrcpy_wid, 0, 0, sw, sh)
-            _raise_window(self.overlay.winfo_id())
-        except Exception:
-            pass
-        self.root.after(1500, self._keep_above)
+
 
     def _poll(self):
         if not self.alive:
