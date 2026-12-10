@@ -1,28 +1,27 @@
 #!/usr/bin/env bash
 # Android Mirror Launcher
-# Downloads scrcpy if needed, then runs the framed mirror
+# Auto-detects USB/WiFi, launches framed mirror or app windows
 
 set -euo pipefail
 
 SCRCX_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRCX_PY="${SCRCX_DIR}/scrcx"
-FRAMES_DIR="${SCRCX_DIR}/frames"
 SCRCpy_DIR="${SCRCX_DIR}/scrcpy-bin"
-SCRCpy_BIN="${SCRCpy_DIR}/scrcpy"
 SCRCpy_REAL="${SCRCpy_DIR}/scrcpy-real"
 
 DEFAULT_FRAME="pixel_9"
 DEFAULT_HEIGHT="90%"
 
-# Colors
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
 NC='\033[0m'
 
 log_info() { echo -e "${GREEN}[info]${NC} $*"; }
 log_warn() { echo -e "${YELLOW}[warn]${NC} $*"; }
 log_err() { echo -e "${RED}[err]${NC} $*"; }
+log_hint() { echo -e "${BLUE}[hint]${NC} $*"; }
 
 download_scrcpy() {
     local version="v5.0.1"
@@ -39,7 +38,6 @@ download_scrcpy() {
     tar -xzf "${tmp_tar}" -C "${SCRCpy_DIR}" --strip-components=1
     rm -f "${tmp_tar}"
 
-    # Rename original binary to scrcpy-real
     if [[ -f "${SCRCpy_DIR}/scrcpy" && ! -f "${SCRCpy_REAL}" ]]; then
         mv "${SCRCpy_DIR}/scrcpy" "${SCRCpy_REAL}"
     fi
@@ -53,14 +51,70 @@ ensure_scrcpy() {
     fi
 }
 
-get_device_serial() {
-    local serial
-    serial=$(adb devices 2>/dev/null | awk '/device$/{print $1; exit}')
-    if [[ -z "${serial}" ]]; then
-        log_err "No authorized USB device found. Connect phone, enable USB debugging, accept prompt."
-        return 1
+# Get all authorized devices (USB + TCP)
+get_devices() {
+    adb devices 2>/dev/null | awk '/device$/{print $1}'
+}
+
+# Auto-connect to WiFi device if only USB was authorized before
+auto_connect_wifi() {
+    local usb_serial="$1"
+    # Try to get phone IP from adb shell
+    local ip
+    ip=$(adb -s "${usb_serial}" shell ip route 2>/dev/null | awk '/wlan0/ && /src/ {for(i=1;i<=NF;i++) if($i=="src") print $(i+1); exit}')
+    if [[ -n "${ip}" ]]; then
+        log_info "Found phone WiFi IP: ${ip}"
+        adb connect "${ip}:5555" >/dev/null 2>&1 && log_info "Connected to ${ip}:5555"
     fi
-    echo "${serial}"
+}
+
+pick_device() {
+    local devices=()
+    mapfile -t devices < <(get_devices)
+
+    if [[ ${#devices[@]} -eq 0 ]]; then
+        log_err "No authorized devices. Enable USB debugging, accept prompt, or run 'adb tcpip 5555' then 'adb connect IP:5555'"
+        return 1
+    elif [[ ${#devices[@]} -eq 1 ]]; then
+        echo "${devices[0]}"
+        return 0
+    else
+        log_info "Multiple devices found:"
+        for i in "${!devices[@]}"; do
+            local model
+            model=$(adb -s "${devices[i]}" shell getprop ro.product.model 2>/dev/null | tr -d '\r')
+            echo "  [$i] ${devices[i]} (${model})"
+        done
+        read -rp "Select device [0]: " choice
+        choice=${choice:-0}
+        echo "${devices[choice]}"
+    fi
+}
+
+get_app_package() {
+    local query="$1"
+    # Try exact match first
+    local pkg
+    pkg=$(adb shell pm list packages 2>/dev/null | grep -i "^package:${query}$" | cut -d: -f2)
+    if [[ -n "${pkg}" ]]; then echo "${pkg}"; return; fi
+    # Fuzzy match
+    pkg=$(adb shell pm list packages 2>/dev/null | grep -i "${query}" | head -1 | cut -d: -f2)
+    if [[ -n "${pkg}" ]]; then echo "${pkg}"; return; fi
+    # Common aliases
+    case "${query,,}" in
+        yt|youtube) echo "com.google.android.youtube" ;;
+        ig|insta|instagram) echo "com.instagram.android" ;;
+        tw|twitter|x) echo "com.twitter.android" ;;
+        wa|whatsapp) echo "com.whatsapp" ;;
+        tg|telegram) echo "org.telegram.messenger" ;;
+        dc|discord) echo "com.discord" ;;
+        sp|spotify) echo "com.spotify.music" ;;
+        nm|netflix) echo "com.netflix.mediaclient" ;;
+        gm|gmail) echo "com.google.android.gm" ;;
+        maps|gmaps) echo "com.google.android.apps.maps" ;;
+        chrome|browser) echo "com.android.chrome" ;;
+        *) echo "${query}" ;;
+    esac
 }
 
 main() {
@@ -68,6 +122,10 @@ main() {
     local height="${DEFAULT_HEIGHT}"
     local serial=""
     local flex=false
+    local app=""
+    local stay_awake=false
+    local list_apps=false
+    local auto_wifi=false
 
     # Parse args
     while [[ $# -gt 0 ]]; do
@@ -76,9 +134,14 @@ main() {
             --frame) frame="${2:-pixel_9}"; shift 2 ;;
             --height) height="${2:-90%}"; shift 2 ;;
             --serial) serial="${2:-}"; shift 2 ;;
+            --app) app="${2:-}"; shift 2 ;;
+            --stay-awake|--screen-off) stay_awake=true; shift ;;
+            --auto-wifi) auto_wifi=true; shift ;;
+            --list-apps) list_apps=true; shift ;;
             -*) log_err "Unknown option: $1"; exit 1 ;;
             *)
-                if [[ -z "${serial}" ]]; then serial="$1"
+                if [[ -z "${app}" ]]; then app="$1"
+                elif [[ -z "${serial}" ]]; then serial="$1"
                 elif [[ "${frame}" == "${DEFAULT_FRAME}" ]]; then frame="$1"
                 elif [[ "${height}" == "${DEFAULT_HEIGHT}" ]]; then height="$1"
                 else serial="$1"; fi
@@ -88,17 +151,80 @@ main() {
 
     ensure_scrcpy || exit 1
 
-    if [[ -z "${serial}" ]]; then
-        serial=$(get_device_serial) || exit 1
+    if [[ "${list_apps}" == "true" ]]; then
+        local s="${serial:-$(pick_device)}"
+        adb -s "${s}" shell pm list packages -3 2>/dev/null | cut -d: -f2 | sort
+        exit 0
     fi
 
-    log_info "Starting mirror for ${serial} with frame ${frame} (flex=${flex})..."
+    if [[ -z "${serial}" ]]; then
+        serial=$(pick_device) || exit 1
+    fi
+
+    # Auto-connect WiFi if requested
+    if [[ "${auto_wifi}" == "true" && "${serial}" != *:* ]]; then
+        auto_connect_wifi "${serial}"
+    fi
+
+    local app_package=""
+    local final_flex="${flex}"
+    if [[ -n "${app}" ]]; then
+        app_package=$(get_app_package "${app}")
+        log_info "Launching app: ${app_package}"
+        final_flex=true  # Apps always flex
+    fi
+
+    # Screen off / stay awake: use scrcpy --power-off-on-close or similar
+    local extra_args=()
+    if [[ "${stay_awake}" == "true" ]]; then
+        extra_args+=("--power-off-on-close")
+        log_hint "Screen will turn off when window closes"
+    fi
+
+    log_info "Starting ${app_package:+app }mirror for ${serial} (frame=${frame}, flex=${final_flex})..."
     export PYTHONPATH="${SCRCX_PY}:${PYTHONPATH:-}"
     exec python3 -m scrcx.phone "${serial}" "${SCRCpy_REAL}" \
         --frame "${frame}" \
         --height "${height}" \
-        $( [[ "${flex}" == "true" ]] && echo "--flex" ) \
+        $( [[ "${final_flex}" == "true" ]] && echo "--flex" ) \
+        $( [[ -n "${app_package}" ]] && echo "--app-package" "${app_package}" ) \
+        "${extra_args[@]}" \
         "$@"
 }
+
+# Show help if no args and not in pipe
+if [[ $# -eq 0 && -t 0 ]]; then
+    cat <<EOF
+Android Mirror Launcher
+
+Usage: ./bin/scrcpy-launcher [OPTIONS] [APP]
+
+Options:
+  --flex              Enable flexible resizable window (iPhone mirroring style)
+  --frame NAME        Frame: pixel_9 (default), pixel_8, pixel_3a
+  --height SIZE       Window height: pixels (800) or percentage (90%)
+  --serial SERIAL     Specific device serial (auto-detects if omitted)
+  --app PKG           Launch specific app in flex mode (aliases: yt, ig, tw, wa, tg, dc, sp, nm, gm, maps, chrome)
+  --stay-awake        Turn screen off when window closes (--power-off-on-close)
+  --auto-wifi         Auto-connect to phone WiFi after USB auth
+  --list-apps         List installed user apps and exit
+
+Examples:
+  ./bin/scrcpy-launcher                    # Mirror phone (auto USB/WiFi)
+  ./bin/scrcpy-launcher --flex             # Flexible resizable mirror
+  ./bin/scrcpy-launcher yt                 # YouTube in flex window
+  ./bin/scrcpy-launcher --app com.pkg      # Any app by package name
+  ./bin/scrcpy-launcher --stay-awake yt    # YouTube, screen off on close
+  ./bin/scrcpy-launcher --auto-wifi        # Auto-connect WiFi after USB
+  ./bin/scrcpy-launcher --list-apps        # Show installable apps
+
+WiFi Setup (one-time):
+  1. USB connect, enable debugging
+  2. adb tcpip 5555
+  3. adb connect PHONE_IP:5555
+  4. ./bin/scrcpy-launcher --auto-wifi     # Auto-reconnects next time
+EOF
+    exit 0
+fi
 
 main "$@"

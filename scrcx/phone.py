@@ -435,7 +435,7 @@ def _audio_candidates(serial, enable):
     return out
 
 
-def _launch_scrcpy(binary, serial, art, title, max_size, fps, audio):
+def _launch_scrcpy(binary, serial, art, title, max_size, fps, audio, app_package=None, power_off_on_close=False):
     env = os.environ.copy()
     env["SDL_VIDEODRIVER"] = "x11"
     folder = os.path.dirname(os.path.abspath(binary))
@@ -468,11 +468,15 @@ def _launch_scrcpy(binary, serial, art, title, max_size, fps, audio):
             "--hwdec=disabled",
             *flags,
         ]
+        if app_package:
+            cmd.extend(["--start-app", app_package])
+        if power_off_on_close:
+            cmd.append("--power-off-on-close")
         logf = open(log_path, "w")
         proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL, env=env)
-        print(f"[phone] scrcpy audio={name} pid={proc.pid} log={log_path}", flush=True)
-        wid = _find_window(title, proc, timeout=12.0)
+        print(f"[phone] scrcpy audio={name} pid={proc.pid} log={log_path} app={app_package or 'mirror'}", flush=True)
+        wid = _find_window(title, proc, timeout=15.0)
         if wid:
             _write_audio_cache(serial, name, flags)
             return proc, wid, name, logf
@@ -494,7 +498,8 @@ def _launch_scrcpy(binary, serial, art, title, max_size, fps, audio):
 
 class FramedMirror:
     def __init__(self, root, serial, binary, frame=DEFAULT_FRAME, height=None,
-                 max_size=1152, fps=60, audio=True, flex=False):
+                 max_size=1152, fps=60, audio=True, flex=False, app_package=None,
+                 power_off_on_close=False):
         self.root = root
         self.serial = serial
         self.binary = binary
@@ -503,6 +508,8 @@ class FramedMirror:
         self.scrcpy_wid = None
         self.alive = False
         self.flex = flex
+        self.app_package = app_package
+        self.power_off_on_close = power_off_on_close
         self._resize_job = None
 
         root.withdraw()
@@ -520,12 +527,21 @@ class FramedMirror:
         sw, sh = self.art.screen_size
 
         # One managed top-level: body canvas + video container + mask.
-        root.title("Android Mirror")
+        title = f"Android Mirror — {app_package}" if app_package else "Android Mirror"
+        root.title(title)
         root.configure(bg="#000000")
         root.geometry(f"{fw}x{fh}+{fx}+{fy}")
         root.resizable(True, True)
         root.minsize(180, 360)
         root.attributes("-topmost", True)
+
+        # Hyprland/Wayland: force floating, no decorations
+        try:
+            root.attributes("-type", "normal")
+        except tk.TclError:
+            pass
+        # Set WM_CLASS for Hyprland window rules (via xprop after window mapped)
+        self._set_wm_class = True
 
         # Main canvas with frame art
         self.canvas = tk.Canvas(root, width=fw, height=fh, highlightthickness=0,
@@ -577,15 +593,49 @@ class FramedMirror:
         _undecorate(root)
         _remap_window(root)
         root.update()
+        # Set WM_CLASS for Hyprland window rules
+        try:
+            from Xlib import display, X
+            d = display.Display()
+            win = d.create_resource_object("window", root.winfo_id())
+            # WM_CLASS is two null-terminated strings: instance, class
+            win.change_property(
+                d.intern_atom("WM_CLASS"),
+                d.intern_atom("STRING"),
+                8,
+                b"AndroidMirror\0AndroidMirror\0"
+            )
+            # Also set _NET_WM_WINDOW_TYPE to dialog/tooltip for floating
+            win.change_property(
+                d.intern_atom("_NET_WM_WINDOW_TYPE"),
+                d.intern_atom("ATOM"),
+                32,
+                [d.intern_atom("_NET_WM_WINDOW_TYPE_DIALOG")]
+            )
+            # Set _NET_WM_STATE_ABOVE and _NET_WM_STATE_SKIP_TASKBAR
+            win.change_property(
+                d.intern_atom("_NET_WM_STATE"),
+                d.intern_atom("ATOM"),
+                32,
+                [
+                    d.intern_atom("_NET_WM_STATE_ABOVE"),
+                    d.intern_atom("_NET_WM_STATE_SKIP_TASKBAR"),
+                    d.intern_atom("_NET_WM_STATE_SKIP_PAGER")
+                ]
+            )
+            d.sync()
+            d.close()
+        except Exception as e:
+            print(f"[phone] WM_CLASS set failed: {e}", flush=True)
         _raise_window(self.overlay.winfo_id())
         fx = root.winfo_rootx()
         fy = root.winfo_rooty()
 
         tag = f"scrcpy-frame-{serial}-{os.getpid()}"
         self.proc, self.scrcpy_wid, audio_name, self.logf = _launch_scrcpy(
-            binary, serial, self.art, tag, max_size, fps, audio
+            binary, serial, self.art, tag, max_size, fps, audio, self.app_package, self.power_off_on_close
         )
-        print(f"[phone] mirror running (audio={audio_name}) window={self.scrcpy_wid}", flush=True)
+        print(f"[phone] {'app' if self.app_package else 'mirror'} running (audio={audio_name}) window={self.scrcpy_wid}", flush=True)
 
         _reparent(self.scrcpy_wid, self.holder, sw, sh)
         _move_resize_window(self.scrcpy_wid, 0, 0, sw, sh)
@@ -948,13 +998,14 @@ class FramedMirror:
             pass
 
 
-def run(serial, binary, frame=DEFAULT_FRAME, height=None, max_size=1152, fps=60, audio=True, flex=False):
-    root = tk.Tk(className="scrcx")
+def run(serial, binary, frame=DEFAULT_FRAME, height=None, max_size=1152, fps=60, audio=True, flex=False, app_package=None, power_off_on_close=False):
+    root = tk.Tk(className="AndroidMirror")
     mirror = None
     try:
         try:
             mirror = FramedMirror(root, serial, binary, frame=frame, height=height,
-                                  max_size=max_size, fps=fps, audio=audio, flex=flex)
+                                  max_size=max_size, fps=fps, audio=audio, flex=flex,
+                                  app_package=app_package, power_off_on_close=power_off_on_close)
         except Exception as exc:
             traceback.print_exc()
             root.deiconify()
