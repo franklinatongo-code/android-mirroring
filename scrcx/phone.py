@@ -494,13 +494,16 @@ def _launch_scrcpy(binary, serial, art, title, max_size, fps, audio):
 
 class FramedMirror:
     def __init__(self, root, serial, binary, frame=DEFAULT_FRAME, height=None,
-                 max_size=1152, fps=60, audio=True):
+                 max_size=1152, fps=60, audio=True, flex=False):
         self.root = root
         self.serial = serial
+        self.binary = binary
         self.proc = None
         self.logf = None
         self.scrcpy_wid = None
         self.alive = False
+        self.flex = flex
+        self._resize_job = None
 
         root.withdraw()
         screen_w = root.winfo_screenwidth()
@@ -516,31 +519,37 @@ class FramedMirror:
         sx, sy = self.art.screen_pos
         sw, sh = self.art.screen_size
 
-        # One managed top-level: body canvas + video container + mask.  A
-        # normal window (not a splash) appears in Alt-Tab/Overview; Motif hints
-        # below remove the titlebar so the phone art stays clean.
+        # One managed top-level: body canvas + video container + mask.
         root.title("Android Mirror")
         root.configure(bg="#000000")
         root.geometry(f"{fw}x{fh}+{fx}+{fy}")
-        root.resizable(False, False)
+        root.resizable(True, True)
+        root.minsize(180, 360)
         root.attributes("-topmost", True)
 
+        # Main canvas with frame art
         self.canvas = tk.Canvas(root, width=fw, height=fh, highlightthickness=0,
                                 bd=0, bg="#000000", cursor="fleur")
         self.canvas.pack(fill="both", expand=True)
         self.tkimg = ImageTk.PhotoImage(self.art.image())
-        self.canvas.create_image(0, 0, anchor="nw", image=self.tkimg)
+        self.frame_item = self.canvas.create_image(0, 0, anchor="nw", image=self.tkimg)
         self._drag = None
-        self.canvas.bind("<ButtonPress-1>", self._drag_start)
-        self.canvas.bind("<B1-Motion>", self._drag_move)
-        self.canvas.bind("<ButtonRelease-1>", self._drag_end)
+        self._resize_handle = None
+        self._resize_start_geom = None
+        self.canvas.bind("<ButtonPress-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_motion)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.canvas.bind("<Motion>", self._on_hover)
+        self.canvas.bind("<Leave>", self._on_leave)
         root.bind("<Control-q>", lambda e: self.close())
         root.bind("<Escape>", lambda e: self.close())
+        root.bind("<Configure>", self._on_configure)
 
-        self.holder = tk.Frame(root, bg="#000000", bd=0, highlightthickness=0,
-                               width=sw, height=sh)
+        # Video holder - will be scaled with frame
+        self.holder = tk.Frame(root, bg="#000000", bd=0, highlightthickness=0)
         self.holder.place(x=sx, y=sy, width=sw, height=sh)
 
+        # Overlay (rounded corners + camera)
         overlay_img, overlay_mask = self.art.overlay()
         self.overlay = tk.Canvas(root, width=sw, height=sh, bd=0,
                                  highlightthickness=0, bg="#000000")
@@ -548,6 +557,19 @@ class FramedMirror:
         self.overlay_tk = ImageTk.PhotoImage(overlay_img)
         self.overlay.create_image(0, 0, anchor="nw", image=self.overlay_tk)
         self.overlay_mask = overlay_mask
+
+        # Resize handles (invisible until hover)
+        self._handles = {}
+        self._create_handles()
+        self._handles_visible = False
+
+        # Flex state
+        self.flex = flex
+        self._resize_job = None
+        self._last_scale = 1.0
+        self._target_scale = 1.0
+        self._animating = False
+        self._app_mode = False  # auto-flex when app opens
 
         root.update_idletasks()
         root.deiconify()
@@ -593,6 +615,169 @@ class FramedMirror:
 
     # -- actions
 
+    def _create_handles(self):
+        """Create invisible resize handles on all edges and corners."""
+        handle_size = 8
+        handles = {
+            'nw': (0, 0, 'top_left_corner'),
+            'ne': (1, 0, 'top_right_corner'),
+            'sw': (0, 1, 'bottom_left_corner'),
+            'se': (1, 1, 'bottom_right_corner'),
+            'n': (0.5, 0, 'top_side'),
+            's': (0.5, 1, 'bottom_side'),
+            'w': (0, 0.5, 'left_side'),
+            'e': (1, 0.5, 'right_side'),
+        }
+        for name, (rx, ry, cursor) in handles.items():
+            h = tk.Frame(self.root, bg="", width=handle_size, height=handle_size, cursor=cursor)
+            h.bind("<ButtonPress-1>", lambda e, n=name: self._resize_start(e, n))
+            h.bind("<B1-Motion>", lambda e, n=name: self._resize_motion(e, n))
+            h.bind("<ButtonRelease-1>", self._resize_end)
+            h.bind("<Enter>", lambda e, n=name: self._show_handles())
+            self._handles[name] = h
+
+    def _update_handles(self):
+        """Position handles at window edges."""
+        w = self.root.winfo_width()
+        h = self.root.winfo_height()
+        hs = 8
+        positions = {
+            'nw': (0, 0),
+            'ne': (w - hs, 0),
+            'sw': (0, h - hs),
+            'se': (w - hs, h - hs),
+            'n': (w // 2 - hs // 2, 0),
+            's': (w // 2 - hs // 2, h - hs),
+            'w': (0, h // 2 - hs // 2),
+            'e': (w - hs, h // 2 - hs // 2),
+        }
+        for name, (x, y) in positions.items():
+            self._handles[name].place(x=x, y=y)
+
+    def _show_handles(self):
+        if not self._handles_visible:
+            self._handles_visible = True
+            for h in self._handles.values():
+                h.config(bg="#007AFF")
+                h.lift()
+
+    def _hide_handles(self):
+        if self._handles_visible and not self._resize_handle:
+            self._handles_visible = False
+            for h in self._handles.values():
+                h.config(bg="")
+
+    def _on_hover(self, event):
+        """Show handles when mouse near edge."""
+        w = self.canvas.winfo_width()
+        h = self.canvas.winfo_height()
+        margin = 12
+        near_edge = (event.x <= margin or event.x >= w - margin or
+                     event.y <= margin or event.y >= h - margin)
+        if near_edge:
+            self._show_handles()
+        else:
+            self._hide_handles()
+
+    def _on_leave(self, event):
+        self._hide_handles()
+
+    def _on_press(self, event):
+        """Unified press handler - drag or resize."""
+        w = self.canvas.winfo_width()
+        h = self.canvas.winfo_height()
+        margin = 12
+        # Check if clicking on resize handle area
+        if event.x <= margin:
+            if event.y <= margin: self._resize_handle = 'nw'
+            elif event.y >= h - margin: self._resize_handle = 'sw'
+            else: self._resize_handle = 'w'
+        elif event.x >= w - margin:
+            if event.y <= margin: self._resize_handle = 'ne'
+            elif event.y >= h - margin: self._resize_handle = 'se'
+            else: self._resize_handle = 'e'
+        elif event.y <= margin:
+            self._resize_handle = 'n'
+        elif event.y >= h - margin:
+            self._resize_handle = 's'
+        else:
+            self._resize_handle = None
+            self._drag = (event.x_root, event.y_root,
+                          self.root.winfo_rootx(), self.root.winfo_rooty())
+        if self._resize_handle:
+            self._resize_start_geom = (
+                self.root.winfo_rootx(), self.root.winfo_rooty(),
+                self.root.winfo_width(), self.root.winfo_height()
+            )
+        return "break"
+
+    def _on_motion(self, event):
+        if self._resize_handle:
+            self._resize_motion(event, self._resize_handle)
+        elif self._drag:
+            self._drag_move(event)
+        return "break"
+
+    def _on_release(self, event):
+        if self._resize_handle:
+            self._resize_end(event)
+        elif self._drag:
+            self._drag_end(event)
+        self._resize_handle = None
+        self._resize_start_geom = None
+        return "break"
+
+    def _resize_start(self, event, handle):
+        self._resize_handle = handle
+        self._resize_start_geom = (
+            self.root.winfo_rootx(), self.root.winfo_rooty(),
+            self.root.winfo_width(), self.root.winfo_height()
+        )
+        return "break"
+
+    def _resize_motion(self, event, handle):
+        if not self._resize_start_geom:
+            return "break"
+        x0, y0, w0, h0 = self._resize_start_geom
+        dx = event.x_root - self.root.winfo_pointerx() + self.root.winfo_rootx()
+        dy = event.y_root - self.root.winfo_pointery() + self.root.winfo_rooty()
+        # Simpler: use pointer delta from start
+        px = self._resize_start_geom[0] + (event.x_root - self._drag[0]) if self._drag else x0
+        # Better: track from press
+        if not hasattr(self, '_resize_press'):
+            self._resize_press = (event.x_root, event.y_root)
+        prx, pry = self._resize_press
+        dx = event.x_root - prx
+        dy = event.y_root - pry
+        nx, ny, nw, nh = x0, y0, w0, h0
+        min_w, min_h = 180, 360
+        if 'w' in handle:
+            nw = max(min_w, w0 - dx)
+            nx = x0 + (w0 - nw)
+        if 'e' in handle:
+            nw = max(min_w, w0 + dx)
+        if 'n' in handle:
+            nh = max(min_h, h0 - dy)
+            ny = y0 + (h0 - nh)
+        if 's' in handle:
+            nh = max(min_h, h0 + dy)
+        # Maintain aspect ratio for phone frame
+        target_ar = self.art.width / self.art.height if self.art.height else 0.5
+        if nw / nh > target_ar:
+            nw = int(nh * target_ar)
+        else:
+            nh = int(nw / target_ar)
+        self.root.geometry(f"{nw}x{nh}+{nx}+{ny}")
+        return "break"
+
+    def _resize_end(self, event):
+        self._resize_handle = None
+        self._resize_start_geom = None
+        if hasattr(self, '_resize_press'):
+            del self._resize_press
+        self._focus_scrcpy()
+        return "break"
+
     def _drag_start(self, event):
         self._drag = (
             event.x_root,
@@ -608,7 +793,6 @@ class FramedMirror:
         px, py, wx, wy = self._drag
         nx = wx + event.x_root - px
         ny = wy + event.y_root - py
-        # Keep most of the frame reachable even when dragged to an edge.
         nx = max(60 - self.art.width, min(nx, self.root.winfo_screenwidth() - 60))
         ny = max(0, min(ny, self.root.winfo_screenheight() - 60))
         self.root.geometry(f"+{nx}+{ny}")
@@ -619,6 +803,62 @@ class FramedMirror:
             self._drag = None
             self._focus_scrcpy()
         return "break"
+
+    def _on_configure(self, event):
+        """Handle window resize - debounced."""
+        if event.widget is not self.root:
+            return
+        self._update_handles()
+        if self._resize_job:
+            self.root.after_cancel(self._resize_job)
+        self._resize_job = self.root.after(50, self._apply_resize)
+
+    def _apply_resize(self):
+        """Apply smooth resize with scaling."""
+        if not self.alive:
+            return
+        self._resize_job = None
+        nw = self.root.winfo_width()
+        nh = self.root.winfo_height()
+        if nw <= 1 or nh <= 1:
+            return
+        # Compute scale factor
+        scale_w = nw / self.art.width
+        scale_h = nh / self.art.height
+        scale = min(scale_w, scale_h)
+        # Don't rescale if change is tiny
+        if abs(scale - self._last_scale) < 0.02:
+            return
+        self._last_scale = scale
+        # Recompute frame art at new height
+        try:
+            new_h = int(self.art.height * scale)
+            aspect = _device_aspect(self.serial, self.binary)
+            self.art = FrameArt(self.art.name, new_h, screen_aspect=aspect)
+            # Update canvas
+            self.tkimg = ImageTk.PhotoImage(self.art.image())
+            self.canvas.itemconfig(self.frame_item, image=self.tkimg)
+            self.canvas.config(width=self.art.width, height=self.art.height)
+            # Reposition holder & overlay
+            sx, sy = self.art.screen_pos
+            sw, sh = self.art.screen_size
+            self.holder.place(x=sx, y=sy, width=sw, height=sh)
+            overlay_img, overlay_mask = self.art.overlay()
+            self.overlay_tk = ImageTk.PhotoImage(overlay_img)
+            self.overlay.itemconfig(self.overlay.find_all()[0], image=self.overlay_tk)
+            self.overlay.config(width=sw, height=sh)
+            self.overlay.place(x=sx, y=sy, width=sw, height=sh)
+            self.overlay_mask = overlay_mask
+            # Reshape windows
+            _shape_main(self.root, self.art.shape_mask(), self.art.input_mask())
+            from PIL import Image as _Image
+            empty = _Image.new("1", (sw, sh), 0)
+            _shape_window(self.overlay.winfo_id(), self.overlay_mask, empty)
+            # Resize scrcpy child
+            if self.scrcpy_wid:
+                _move_resize_window(self.scrcpy_wid, 0, 0, sw, sh)
+        except Exception as exc:
+            print(f"[phone] flex resize failed: {exc}", flush=True)
 
     def _focus_scrcpy(self):
         if self.scrcpy_wid:
@@ -658,7 +898,31 @@ class FramedMirror:
             print(f"[phone] scrcpy exited ({self.proc.returncode})", flush=True)
             self.close()
             return
+        # Auto-detect app launch for flex mode
+        if not self._app_mode and self.scrcpy_wid:
+            self._check_app_mode()
         self.root.after(500, self._poll)
+
+    def _check_app_mode(self):
+        """Detect if an app is open (window title changed from generic)."""
+        try:
+            title = _xdo_quiet("getwindowname", str(self.scrcpy_wid))
+            if title and "scrcpy-frame-" not in title and len(title) > 10:
+                # App likely opened - enable flex mode
+                self._enable_app_mode()
+        except Exception:
+            pass
+
+    def _enable_app_mode(self):
+        """Switch to flex mode when app detected."""
+        if self._app_mode:
+            return
+        self._app_mode = True
+        self.flex = True
+        self.root.resizable(True, True)
+        self.root.minsize(180, 360)
+        self._show_handles()
+        print("[phone] App mode detected - flex enabled", flush=True)
 
     def close(self):
         if not self.alive:
@@ -684,13 +948,13 @@ class FramedMirror:
             pass
 
 
-def run(serial, binary, frame=DEFAULT_FRAME, height=None, max_size=1152, fps=60, audio=True):
+def run(serial, binary, frame=DEFAULT_FRAME, height=None, max_size=1152, fps=60, audio=True, flex=False):
     root = tk.Tk(className="scrcx")
     mirror = None
     try:
         try:
             mirror = FramedMirror(root, serial, binary, frame=frame, height=height,
-                                  max_size=max_size, fps=fps, audio=audio)
+                                  max_size=max_size, fps=fps, audio=audio, flex=flex)
         except Exception as exc:
             traceback.print_exc()
             root.deiconify()

@@ -64,9 +64,27 @@ get_device_serial() {
 }
 
 main() {
-    local frame="${1:-${DEFAULT_FRAME}}"
-    local height="${2:-${DEFAULT_HEIGHT}}"
-    local serial="${3:-}"
+    local frame="${DEFAULT_FRAME}"
+    local height="${DEFAULT_HEIGHT}"
+    local serial=""
+    local flex=false
+
+    # Parse args
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --flex) flex=true; shift ;;
+            --frame) frame="${2:-pixel_9}"; shift 2 ;;
+            --height) height="${2:-90%}"; shift 2 ;;
+            --serial) serial="${2:-}"; shift 2 ;;
+            -*) log_err "Unknown option: $1"; exit 1 ;;
+            *)
+                if [[ -z "${serial}" ]]; then serial="$1"
+                elif [[ "${frame}" == "${DEFAULT_FRAME}" ]]; then frame="$1"
+                elif [[ "${height}" == "${DEFAULT_HEIGHT}" ]]; then height="$1"
+                else serial="$1"; fi
+                shift ;;
+        esac
+    done
 
     ensure_scrcpy || exit 1
 
@@ -74,11 +92,12 @@ main() {
         serial=$(get_device_serial) || exit 1
     fi
 
-    log_info "Starting mirror for ${serial} with frame ${frame}..."
+    log_info "Starting mirror for ${serial} with frame ${frame} (flex=${flex})..."
     export PYTHONPATH="${SCRCX_PY}:${PYTHONPATH:-}"
     exec python3 -m scrcx.phone "${serial}" "${SCRCpy_REAL}" \
         --frame "${frame}" \
         --height "${height}" \
+        $( [[ "${flex}" == "true" ]] && echo "--flex" ) \
         "$@"
 }
 
