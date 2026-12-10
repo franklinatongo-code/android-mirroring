@@ -2,7 +2,15 @@
 
 A realistic, modern Android phone frame around a live scrcpy mirror. The video and frame are permanently glued as one window — move, resize, or close the frame and the mirror goes with it.
 
-![Android Mirror](docs/screenshot.png)
+## Screenshots
+
+| Overview | Close-up (corners & camera) |
+|----------|----------------------------|
+| ![Overview](docs/screenshots/frame-overview.png) | ![Close-up](docs/screenshots/frame-closeup.png) |
+
+| Dragging the window | App menu entry |
+|---------------------|----------------|
+| ![Drag](docs/screenshots/frame-drag.png) | ![Menu](docs/screenshots/frame-menu.png) |
 
 ## Features
 
