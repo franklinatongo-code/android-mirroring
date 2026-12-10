@@ -312,7 +312,7 @@ main() {
     exec python3 -m scrcx.phone "${serial}" "${SCRCpy_REAL}" \
         --frame "${frame}" \
         --height "${height_px}" \
-        $( [[ "${final_flex}" == "true" ]] && echo "--flex-display" ) \
+        $( [[ "${final_flex}" == "true" ]] && echo "--flex" ) \
         $( [[ -n "${app_package}" ]] && echo "--app-package" "${app_package}" ) \
         $( [[ "${stay_awake}" == "true" ]] && echo "--power-off-on-close" ) \
         "$@"
