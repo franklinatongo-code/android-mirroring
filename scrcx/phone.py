@@ -278,28 +278,69 @@ def _device_aspect(serial, binary):
 # ---------------------------------------------------------------- x11
 
 
-def _xdo(*args, timeout=10):
+def _window_title(wid):
+    from Xlib import display
+
+    d = display.Display()
     try:
-        return subprocess.run(["xdotool", *args], capture_output=True, text=True, timeout=timeout)
+        win = d.create_resource_object("window", int(wid))
+        name = win.get_wm_name()
+        if not name:
+            try:
+                prop = win.get_full_property(d.intern_atom("_NET_WM_NAME"), 0)
+                if prop is not None:
+                    name = prop.value
+            except Exception:
+                pass
+        if isinstance(name, bytes):
+            name = name.decode("utf-8", "replace")
+        return name or ""
     except Exception:
-        return None
-
-
-def _xdo_quiet(*args, timeout=10):
-    res = _xdo(*args, timeout=timeout)
-    return res.stdout.strip() if res else ""
+        return ""
+    finally:
+        d.close()
 
 
 def _find_window(title, proc=None, timeout=12.0):
+    """Find a window by exact title using Xlib (no xdotool dependency)."""
+    from Xlib import display
+
     deadline = time.time() + timeout
     while time.time() < deadline:
-        out = _xdo_quiet("search", "--name", f"^{re.escape(title)}$")
-        if out:
-            return out.splitlines()[0]
+        d = display.Display()
+        try:
+            stack = [d.screen().root]
+            while stack:
+                win = stack.pop()
+                try:
+                    if _window_name(win, d) == title:
+                        return str(win.id)
+                    stack.extend(win.query_tree().children)
+                except Exception:
+                    continue
+        finally:
+            d.close()
         if proc is not None and proc.poll() is not None:
             return None
         time.sleep(0.15)
     return None
+
+
+def _window_name(win, d):
+    try:
+        name = win.get_wm_name()
+    except Exception:
+        name = None
+    if not name:
+        try:
+            prop = win.get_full_property(d.intern_atom("_NET_WM_NAME"), 0)
+            if prop is not None:
+                name = prop.value
+        except Exception:
+            pass
+    if isinstance(name, bytes):
+        name = name.decode("utf-8", "replace")
+    return name or ""
 
 
 def _wm_frame_id(widget):
@@ -1118,8 +1159,20 @@ class FramedMirror:
             print(f"[phone] flex resize failed: {exc}", flush=True)
 
     def _focus_scrcpy(self):
-        if self.scrcpy_wid:
-            _xdo("windowfocus", str(self.scrcpy_wid))
+        if not self.scrcpy_wid:
+            return
+        try:
+            from Xlib import X, display
+
+            d = display.Display()
+            try:
+                win = d.create_resource_object("window", int(self.scrcpy_wid))
+                win.set_input_focus(X.RevertToParent, X.CurrentTime)
+                d.sync()
+            finally:
+                d.close()
+        except Exception:
+            pass
 
     def _position_scrcpy(self, x, y, w, h):
         """Resize the embedded scrcpy window inside the frame's holder."""
@@ -1147,7 +1200,7 @@ class FramedMirror:
     def _check_app_mode(self):
         """Detect if an app is open (window title changed from generic)."""
         try:
-            title = _xdo_quiet("getwindowname", str(self.scrcpy_wid))
+            title = _window_title(self.scrcpy_wid)
             if title and "scrcpy-frame-" not in title and len(title) > 10:
                 # App likely opened - enable flex mode
                 self._enable_app_mode()

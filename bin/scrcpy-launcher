@@ -312,27 +312,29 @@ main() {
         final_flex=true  # Apps always flex
     fi
 
-    # Convert height percentage to pixels
-    local height_px
+    # Convert height percentage to pixels; if there is no xrandr, let the
+    # Python side pick 90% of the real screen height itself.
+    local height_px=""
     if [[ "${height}" == *% ]]; then
         local pct="${height%%%}"
-        local screen_h
-        screen_h=$(xrandr --current 2>/dev/null | grep '*' | head -1 | awk '{print $1}' | cut -dx -f2)
-        [[ -z "${screen_h}" ]] && screen_h=1080
-        height_px=$((screen_h * pct / 100))
+        local screen_h=""
+        if command -v xrandr >/dev/null 2>&1; then
+            screen_h=$(xrandr --current 2>/dev/null | grep '*' | head -1 | awk '{print $1}' | cut -dx -f2)
+        fi
+        [[ -n "${screen_h}" ]] && height_px=$((screen_h * pct / 100))
     else
         height_px="${height}"
     fi
 
+    local args=(--frame "${frame}")
+    [[ -n "${height_px}" ]] && args+=(--height "${height_px}")
+    [[ "${final_flex}" == "true" ]] && args+=(--flex)
+    [[ -n "${app_package}" ]] && args+=(--app-package "${app_package}")
+    [[ "${stay_awake}" == "true" ]] && args+=(--power-off-on-close)
+
     log_info "Starting ${app_package:+app }mirror for ${serial} (frame=${frame}, flex=${final_flex})..."
     export PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}"
-    exec "${PYTHON_BIN}" -m scrcx.phone "${serial}" "${SCRCpy_REAL}" \
-        --frame "${frame}" \
-        --height "${height_px}" \
-        $( [[ "${final_flex}" == "true" ]] && echo "--flex" ) \
-        $( [[ -n "${app_package}" ]] && echo "--app-package" "${app_package}" ) \
-        $( [[ "${stay_awake}" == "true" ]] && echo "--power-off-on-close" ) \
-        "$@"
+    exec "${PYTHON_BIN}" -m scrcx.phone "${serial}" "${SCRCpy_REAL}" "${args[@]}" "$@"
 }
 
 # Show help if no args and not in pipe
