@@ -9,11 +9,28 @@ set -euo pipefail
 LAUNCHER_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 REPO_ROOT="$(cd "${LAUNCHER_DIR}/.." && pwd)"
 
-# Use the downloaded scrcpy release directly (portable, no extra copy needed)
-SCRCPY_RELEASE_DIR="/home/alien/Downloads/android mirroring/scrcpy-linux-x86_64-v5.0.1"
+# scrcpy 5.0.1 — prefer a copy bundled next to this script (sendable folder),
+# then a custom override, then the original download location.
+if [[ -n "${SCRCPY_RELEASE_DIR_OVERRIDE:-}" && -x "${SCRCPY_RELEASE_DIR_OVERRIDE}/scrcpy-real" ]]; then
+    SCRCPY_RELEASE_DIR="${SCRCPY_RELEASE_DIR_OVERRIDE}"
+elif [[ -x "${REPO_ROOT}/scrcpy/scrcpy-real" ]]; then
+    SCRCPY_RELEASE_DIR="${REPO_ROOT}/scrcpy"
+elif [[ -x "${REPO_ROOT}/scrcpy-bin/scrcpy-real" ]]; then
+    SCRCPY_RELEASE_DIR="${REPO_ROOT}/scrcpy-bin"
+elif [[ -x "/home/alien/Downloads/android mirroring/scrcpy-linux-x86_64-v5.0.1/scrcpy-real" ]]; then
+    SCRCPY_RELEASE_DIR="/home/alien/Downloads/android mirroring/scrcpy-linux-x86_64-v5.0.1"
+else
+    SCRCPY_RELEASE_DIR="$(dirname "$(command -v scrcpy 2>/dev/null || echo /nonexistent/scrcpy)")"
+fi
 SCRCpy_REAL="${SCRCPY_RELEASE_DIR}/scrcpy-real"
 SCRCpy_SERVER="${SCRCPY_RELEASE_DIR}/scrcpy-server"
 ADB_BIN="${SCRCPY_RELEASE_DIR}/adb"
+
+# Self-contained Python runtime (sendable folder), otherwise system python3.
+PYTHON_BIN="python3"
+if [[ -x "${REPO_ROOT}/python/bin/python3" ]]; then
+    PYTHON_BIN="${REPO_ROOT}/python/bin/python3"
+fi
 
 # Python modules (bundled in repo)
 SCRCX_PY="${REPO_ROOT}/scrcx"
@@ -309,7 +326,7 @@ main() {
 
     log_info "Starting ${app_package:+app }mirror for ${serial} (frame=${frame}, flex=${final_flex})..."
     export PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}"
-    exec python3 -m scrcx.phone "${serial}" "${SCRCpy_REAL}" \
+    exec "${PYTHON_BIN}" -m scrcx.phone "${serial}" "${SCRCpy_REAL}" \
         --frame "${frame}" \
         --height "${height_px}" \
         $( [[ "${final_flex}" == "true" ]] && echo "--flex" ) \
