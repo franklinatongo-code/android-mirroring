@@ -14,6 +14,7 @@ camera above the video, and lets clicks through to scrcpy.
 
 import json
 import os
+import queue
 import re
 import shutil
 import signal
@@ -24,6 +25,11 @@ import traceback
 from tkinter import messagebox
 
 from PIL import Image, ImageChops, ImageTk
+
+try:
+    from . import dnd
+except ImportError:  # allow running this file directly
+    import dnd
 
 STATE = os.path.expanduser("~/.local/state/scrcx")
 TMP = "/tmp/opencode"
@@ -622,6 +628,12 @@ class FramedMirror:
         self.app_package = app_package
         self.power_off_on_close = power_off_on_close
         self._resize_job = None
+        self._dnd_queue = queue.Queue()
+        self._dnd_listener = None
+        self._pusher = None
+        self._toast = None
+        self._toast_label = None
+        self._toast_job = None
 
         root.withdraw()
         screen_w = root.winfo_screenwidth()
@@ -785,7 +797,115 @@ class FramedMirror:
 
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.alive = True
+        self._start_dnd()
         root.after(500, self._poll)
+
+    # -- desktop drag and drop -----------------------------------------
+
+    def _dnd_log(self, text):
+        now = time.time()
+        stamp = time.strftime("%H:%M:%S", time.localtime(now))
+        stamp += f".{int(now * 1000) % 1000:03d}"
+        print(f"[{stamp}] {text}", flush=True)
+
+    def _start_dnd(self):
+        """Accept files/folders dropped on the frame and push them to Android.
+
+        KWin sends XDND to the Tk toplevel only, so the listener taps the
+        ClientMessages with X RECORD while Tk ignores them.  scrcpy's own
+        XDND target is switched off so X11 drag sources resolve to us too.
+        """
+        adb = os.path.join(os.path.dirname(os.path.abspath(self.binary)), "adb")
+        if not os.path.isfile(adb):
+            adb = shutil.which("adb") or "adb"
+        self._pusher = dnd.PushManager(
+            self.serial, adb, self._dnd_status, log=self._dnd_log)
+        self._pusher.prefetch()
+        try:
+            targets = _toplevel_ids(self.root)
+            if self.scrcpy_wid:
+                dnd.clear_xdnd_aware([self.scrcpy_wid])
+            self._dnd_listener = dnd.DropListener(
+                targets, self._dnd_paths, log=self._dnd_log)
+            self._dnd_listener.start()
+            print(f"[phone] drag&drop ready on windows {targets}", flush=True)
+        except Exception as exc:
+            print(f"[phone] drag&drop unavailable: {exc}", flush=True)
+        self.root.after(120, self._poll_dnd)
+
+    def _dnd_paths(self, paths):
+        """Called from the XDND thread when a drop finishes."""
+        names = ", ".join(
+            os.path.basename(p.rstrip("/")) or p for p in paths)
+        self._dnd_queue.put(("status", f"Receiving {names}…"))
+        # PushManager.submit is thread-safe; start the copy immediately
+        # instead of waiting for the next Tk poll tick.
+        try:
+            if self._pusher is not None:
+                self._pusher.submit(paths)
+        except Exception as exc:
+            self._dnd_log(f"[dnd] submit failed: {exc}")
+
+    def _dnd_status(self, text):
+        self._dnd_queue.put(("status", text))
+
+    def _poll_dnd(self):
+        if not self.alive:
+            return
+        while True:
+            try:
+                kind, payload = self._dnd_queue.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "status":
+                self._show_toast(payload)
+        self.root.after(80, self._poll_dnd)
+
+    def _show_toast(self, text):
+        if self._toast is None:
+            self._toast = tk.Toplevel(self.root)
+            self._toast.overrideredirect(True)
+            self._toast.attributes("-topmost", True)
+            try:
+                self._toast.attributes("-type", "tooltip")
+            except tk.TclError:
+                pass
+            self._toast.configure(bg="#10131a")
+            self._toast_label = tk.Label(
+                self._toast, text=text, bg="#10131a", fg="#eaf1ff",
+                font=("DejaVu Sans", 10, "bold"), padx=14, pady=8,
+                justify="center", wraplength=360, bd=0,
+            )
+            self._toast_label.pack()
+        self._toast_label.config(text=text)
+        self._toast.update_idletasks()
+        tw = self._toast.winfo_reqwidth()
+        th = self._toast.winfo_reqheight()
+        rx = self.root.winfo_rootx()
+        ry = self.root.winfo_rooty()
+        rw = self.root.winfo_width()
+        rh = self.root.winfo_height()
+        x = max(8, rx + (rw - tw) // 2)
+        y = ry - th - 10
+        if y < 8:
+            y = min(self.root.winfo_screenheight() - th - 8, ry + rh + 10)
+        self._toast.geometry(f"{tw}x{th}+{x}+{y}")
+        self._toast.deiconify()
+        self._toast.lift()
+        if self._toast_job:
+            try:
+                self.root.after_cancel(self._toast_job)
+            except Exception:
+                pass
+        self._toast_job = self.root.after(3200, self._hide_toast)
+
+    def _hide_toast(self):
+        self._toast_job = None
+        if self._toast is not None:
+            try:
+                self._toast.withdraw()
+            except Exception:
+                pass
 
     # -- actions
 
@@ -1222,6 +1342,16 @@ class FramedMirror:
         if not self.alive:
             return
         self.alive = False
+        try:
+            if self._toast is not None:
+                self._toast.destroy()
+        except Exception:
+            pass
+        try:
+            if self._dnd_listener is not None:
+                self._dnd_listener.stop()
+        except Exception:
+            pass
         try:
             if self.proc and self.proc.poll() is None:
                 self.proc.terminate()

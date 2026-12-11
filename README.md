@@ -31,6 +31,7 @@ The source install below is only needed if you want to modify the code.
 - **Low latency** — Uses the real `scrcpy` binary with software decoding (`--hwdec=disabled`)
 - **PC audio** — Phone sound plays on your speakers (AAC → FLAC → raw fallback, cached per device)
 - **Movable** — Drag anywhere on the frame to reposition
+- **Drag & drop sharing** — Drop a photo, video, or document on the mirror: it is copied to `Download` and shared straight into the app that is open on the phone (WhatsApp, Instagram, ChatGPT, Telegram, …)
 - **Keyboard focus** — Managed window (not override-redirect) so shortcuts like `Alt+H` (Home) work
 
 ## Quick Start
@@ -80,6 +81,20 @@ First run downloads scrcpy v5.0.1 (~20 MB) automatically.
 - Drag on screen → swipes phone
 - Drag on frame border → moves entire window
 
+### Drag & Drop (files and folders)
+
+Drop a file from your desktop straight onto the mirror:
+
+- The file is copied to `/sdcard/Download` on the phone.
+- It is then shared **into the app currently open on the mirrored screen** using the normal Android share intent, with a temporary read grant. WhatsApp opens its contact picker with the image attached; ChatGPT attaches it to the composer; Instagram opens its share sheet.
+- No app picker appears when the foreground app accepts that kind of file. If it does not, Android's share chooser is the fallback.
+- Dropping a folder copies the whole folder to `Download`. Android has no "share a folder" intent, so folders are not auto-attached.
+- Dropping an `.apk` installs it.
+- Temporary copies are **deleted automatically 15 minutes after the drop**, so repeated drops do not fill the phone. Pre-existing files with the same name are never deleted. Set `SCRCX_DND_KEEP_SECONDS` before launching to change the grace period.
+- Typical photo drop-to-app time is ~0.3 s; large videos take as long as the copy itself.
+
+> Sharing needs the phone to be unlocked (the mirror already is) and the bundled `adb` connection to be authorized.
+
 ## How It Works
 
 1. **Launcher** (`bin/scrcpy-launcher`) ensures scrcpy is downloaded, finds the device, and invokes the Python viewer.
@@ -87,6 +102,7 @@ First run downloads scrcpy v5.0.1 (~20 MB) automatically.
 3. **Reparenting** — The scrcpy X11 window is reparented into a container inside the Tk frame using `XReparentWindow`, then forced to `(0,0)` with repeated geometry enforcement (SDL3 repositions after reparent).
 4. **Shaping** — The frame window gets a bounding/input shape matching the phone silhouette. A second shaped overlay draws rounded screen corners and the camera cutout *above* the video.
 5. **Audio** — Tries AAC (OMX.google.aac.encoder) first, falls back to FLAC, then raw, then no-audio; winner cached in `~/.local/state/scrcx/audio-<serial>.json`.
+6. **Drag & drop** — An X RECORD listener sees the XDND messages KWin delivers to the Tk toplevel and fetches `text/uri-list`. The file is pushed with the bundled `adb`, copied into the shell app's FileProvider, and sent with `ACTION_SEND` to the package that owns the virtual display's top activity. Passing the content URI as both intent data and `EXTRA_STREAM` is what grants read access to apps without media permissions.
 
 ## Project Structure
 
@@ -101,6 +117,7 @@ android-mirror/
 │   └── pixel_3a/            # Legacy 18.5:9 frame
 ├── scrcx/
 │   ├── phone.py             # Framed mirror viewer (Tk + Xlib)
+│   ├── dnd.py               # Desktop drag & drop listener + push/share
 │   ├── cli.py               # scrcx CLI (see, tap, app-window, etc.)
 │   └── ...                  # Other scrcx modules
 ├── install.sh               # Installer (run this)
