@@ -67,22 +67,40 @@ def _pick_art(folder, preferred, candidates):
     return None
 
 
-def _compress_band(img, y0, y1, new_mid):
-    """Keep the top and bottom bezels, compress only the straight middle."""
-    w, h = img.size
-    new_mid = max(1, int(round(new_mid)))
-    top = img.crop((0, 0, w, y0))
-    mid = img.crop((0, y0, w, y1)).resize((w, new_mid), Image.Resampling.LANCZOS)
-    bottom = img.crop((0, y1, w, h))
-    out = Image.new("RGBA", (w, y0 + new_mid + bottom.height), (0, 0, 0, 0))
-    out.paste(top, (0, 0))
-    out.paste(mid, (0, y0))
-    out.paste(bottom, (0, y0 + new_mid))
+def _nine_slice(img, rect, size, edges):
+    """Stretch the bezel strips only, keeping the four rounded corners sharp.
+
+    ``rect`` is the screen cut-out in the source image; ``edges`` is the
+    target (left, top, right, bottom) bezel thickness.  The corners are
+    rescaled as whole quarter-rounds, so widening the frame makes a wider
+    tablet without ever squaring the corners.
+    """
+    w0, h0 = img.size
+    x0, y0, x1, y1 = rect
+    left, top, right, bottom = edges
+    tw, th = size
+    out = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+    pieces = [
+        ((0, 0, x0, y0), (0, 0, left, top)),
+        ((x1, 0, w0, y0), (tw - right, 0, tw, top)),
+        ((0, y1, x0, h0), (0, th - bottom, left, th)),
+        ((x1, y1, w0, h0), (tw - right, th - bottom, tw, th)),
+        ((x0, 0, x1, y0), (left, 0, tw - right, top)),
+        ((x0, y1, x1, h0), (left, th - bottom, tw - right, th)),
+        ((0, y0, x0, y1), (0, top, left, th - bottom)),
+        ((x1, y0, w0, y1), (tw - right, top, tw, th - bottom)),
+    ]
+    for src, dst in pieces:
+        dw, dh = dst[2] - dst[0], dst[3] - dst[1]
+        if dw <= 0 or dh <= 0:
+            continue
+        piece = img.crop(src).resize((dw, dh), Image.Resampling.LANCZOS)
+        out.alpha_composite(piece, (dst[0], dst[1]))
     return out
 
 
 class FrameArt:
-    def __init__(self, name, height, screen_aspect=FALLBACK_ASPECT):
+    def __init__(self, name, height, screen_aspect=FALLBACK_ASPECT, width=None):
         folder = os.path.join(FRAMES_DIR, name)
         if not os.path.isdir(folder):
             raise RuntimeError(f"frame {name!r} not found in {FRAMES_DIR}")
@@ -100,20 +118,32 @@ class FrameArt:
         if bg.size != (ar_w, ar_h):
             ar_w, ar_h = bg.size
 
-        # Compress the display band so the cut-out matches the phone screen.
+        # Bezel thickness follows the height; the width then stretches the
+        # screen (and the straight bezel strips), never the rounded corners.
         band_ratio = screen_aspect / (dh / dw) if dh and dw else 1.0
         band_ratio = max(0.5, min(1.5, band_ratio))
-        mid = dh * band_ratio
-        art_h = ar_h - dh + mid
-        scale = float(height) / art_h if art_h else 1.0
+        natural_h = ar_h - dh + dh * band_ratio
+        scale = float(height) / natural_h if natural_h else 1.0
 
-        self.height = int(round(height))
-        self.width = round(ar_w * scale)
-        self.screen_size = (max(2, round(dw * scale)), max(2, round(mid * scale)))
-        self.screen_pos = (round(dx * scale), round(dy * scale))
+        self.height = max(8, int(round(height)))
+        if width is None:
+            width = ar_w * scale
+        self.width = max(8, int(round(width)))
 
-        self.back = _compress_band(bg, dy, dy + dh, mid).resize(
-            (self.width, self.height), Image.Resampling.LANCZOS
+        left = max(1, round(dx * scale))
+        right = max(1, round((ar_w - dx - dw) * scale))
+        top = max(1, round(dy * scale))
+        bottom = max(1, round((ar_h - dy - dh) * scale))
+        if self.width < left + right + 8:
+            self.width = left + right + 8
+        if self.height < top + bottom + 8:
+            self.height = top + bottom + 8
+
+        self.screen_pos = (left, top)
+        self.screen_size = (self.width - left - right, self.height - top - bottom)
+        self.back = _nine_slice(
+            bg, (dx, dy, dx + dw, dy + dh), (self.width, self.height),
+            (left, top, right, bottom),
         )
 
         self.fore = None
@@ -128,9 +158,47 @@ class FrameArt:
             self.fg = Image.open(os.path.join(folder, fg_name)).convert("RGBA").resize(
                 self.screen_size, Image.Resampling.LANCZOS
             )
+            self._keep_punch_hole_round(folder, fg_name)
 
         self.rgba = self._compose()
         self._shape = self._make_shape()
+
+    def _keep_punch_hole_round(self, folder, fg_name):
+        """The mask is stretched with the screen; redraw the camera hole as a
+        circle so it never becomes an oval on a wide tablet frame."""
+        src = Image.open(os.path.join(folder, fg_name)).convert("RGBA")
+        mask = src.getchannel("A")
+        w, h = src.size
+        # Punch-hole: opaque blob near the top centre (border arcs live at
+        # the sides and top edge, so this window isolates the camera).
+        try:
+            import numpy as np
+
+            band = np.array(mask)[8:max(9, int(h * 0.18)), int(w * 0.28):int(w * 0.72)]
+            ys, xs = np.where(band > 40)
+            if len(xs) == 0:
+                return
+            cx0 = int(w * 0.28) + int(xs.min())
+            cx1 = int(w * 0.28) + int(xs.max()) + 1
+            cy0 = 8 + int(ys.min())
+            cy1 = 8 + int(ys.max()) + 1
+        except Exception:
+            return
+        if cx1 - cx0 < 6 or cy1 - cy0 < 6:
+            return
+
+        sw, sh = self.screen_size
+        k = sh / h
+        d = max(6, int(round((cy1 - cy0) * k)))
+        dx = int(round((cx0 + cx1) / 2 * sw / w)) - d // 2
+        dy = int(round((cy0 + cy1) / 2 * sh / h)) - d // 2
+        # Wipe the stretched oval, then paste the round hole.
+        self.fg.paste((0, 0, 0, 0), (
+            int(cx0 * sw / w), int(cy0 * sh / h),
+            int(cx1 * sw / w) + 1, int(cy1 * sh / h) + 1,
+        ))
+        hole = src.crop((cx0, cy0, cx1, cy1)).resize((d, d), Image.Resampling.LANCZOS)
+        self.fg.alpha_composite(hole, (dx, dy))
 
     def _compose(self):
         """Body plus mask/camera, with the screen area left transparent."""
@@ -650,9 +718,13 @@ class FramedMirror:
         )
         print(f"[phone] {'app' if self.app_package else 'mirror'} running (audio={audio_name}) window={self.scrcpy_wid} flex_display={self.flex}", flush=True)
 
-        # Position scrcpy window at screen area (glued, not reparented)
-        # This keeps scrcpy as top-level so --flex-display works
-        self._position_scrcpy(fx + sx, fy + sy, sw, sh)
+        # Reparent scrcpy into the holder so frame + video are ONE window:
+        # dragging/resizing the frame moves the video with it (no lag).
+        try:
+            _reparent(self.scrcpy_wid, self.holder, sw, sh)
+            _move_resize_window(self.scrcpy_wid, 0, 0, sw, sh)
+        except Exception as exc:
+            print(f"[phone] reparent failed: {exc}", flush=True)
         print(f"[phone] glued at frame ({fx},{fy}) {fw}x{fh}; "
               f"screen ({sx},{sy}) {sw}x{sh}", flush=True)
 
@@ -672,23 +744,7 @@ class FramedMirror:
 
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.alive = True
-        # Don't enforce glue - let scrcpy be top-level for flex display
-        # Just keep frame on top and sync scrcpy size on frame resize
-        root.after(500, self._sync_scrcpy)
-
-    def _sync_scrcpy(self):
-        """Sync scrcpy window size/position to frame's screen area."""
-        if not self.alive or not self.scrcpy_wid:
-            return
-        try:
-            fx = self.root.winfo_rootx()
-            fy = self.root.winfo_rooty()
-            sx, sy = self.art.screen_pos
-            sw, sh = self.art.screen_size
-            self._position_scrcpy(fx + sx, fy + sy, sw, sh)
-        except Exception:
-            pass
-        self.root.after(500, self._sync_scrcpy)
+        root.after(500, self._poll)
 
     # -- actions
 
@@ -706,12 +762,21 @@ class FramedMirror:
             'e': (1, 0.5, 'right_side'),
         }
         for name, (rx, ry, cursor) in handles.items():
-            h = tk.Frame(self.root, bg="", width=handle_size, height=handle_size, cursor=cursor)
+            h = tk.Frame(self.root, bg="#000000", width=handle_size, height=handle_size, cursor=cursor)
             h.bind("<ButtonPress-1>", lambda e, n=name: self._resize_start(e, n))
             h.bind("<B1-Motion>", lambda e, n=name: self._resize_motion(e, n))
             h.bind("<ButtonRelease-1>", self._resize_end)
-            h.bind("<Enter>", lambda e, n=name: self._show_handles())
+            h.bind("<Enter>", lambda e, n=name: self._hover_handle(n))
+            h.bind("<Leave>", lambda e, n=name: self._unhover_handle(n))
             self._handles[name] = h
+
+    def _hover_handle(self, name):
+        if not self._handles_visible and not self._resize_handle:
+            self._handles[name].config(bg="#007AFF")
+
+    def _unhover_handle(self, name):
+        if not self._handles_visible and not self._resize_handle:
+            self._handles[name].config(bg="#000000")
 
     def _update_handles(self):
         """Position handles at window edges."""
@@ -742,22 +807,22 @@ class FramedMirror:
         if self._handles_visible and not self._resize_handle:
             self._handles_visible = False
             for h in self._handles.values():
-                h.config(bg="")
+                h.config(bg="#000000")
 
     def _on_hover(self, event):
-        """Show handles when mouse near edge."""
+        """Change the cursor when the pointer nears an edge."""
         w = self.canvas.winfo_width()
         h = self.canvas.winfo_height()
         margin = 20  # Larger hover area
         near_edge = (event.x <= margin or event.x >= w - margin or
                      event.y <= margin or event.y >= h - margin)
-        if near_edge:
-            self._show_handles()
+        if near_edge and self._mode == "auto":
+            self.canvas.config(cursor="sizing")
         else:
-            self._hide_handles()
+            self.canvas.config(cursor="crosshair" if self._mode == "resize" else "fleur")
 
     def _on_leave(self, event):
-        self._hide_handles()
+        pass
 
     def _on_press(self, event):
         """Unified press handler - drag or resize.
@@ -899,12 +964,6 @@ class FramedMirror:
             ny = y0 + (h0 - nh)
         if 's' in handle:
             nh = max(min_h, h0 + dy)
-        # Maintain aspect ratio for phone frame
-        target_ar = self.art.width / self.art.height if self.art.height else 0.5
-        if nw / nh > target_ar:
-            nw = int(nh * target_ar)
-        else:
-            nh = int(nw / target_ar)
         self.root.geometry(f"{nw}x{nh}+{nx}+{ny}")
         # Show live resize dimensions
         self._show_resize_indicator(nw, nh)
@@ -940,6 +999,12 @@ class FramedMirror:
         if hasattr(self, '_resize_press'):
             del self._resize_press
         self._hide_resize_indicator()
+        self._hide_handles()
+        # Configure events during the drag were intentionally skipped;
+        # rebuild the frame once the drag finishes.
+        if self._resize_job:
+            self.root.after_cancel(self._resize_job)
+        self._resize_job = self.root.after(10, self._apply_resize)
         self._focus_scrcpy()
         return "break"
 
@@ -1009,7 +1074,8 @@ class FramedMirror:
         self._resize_job = self.root.after(50, self._apply_resize)
 
     def _apply_resize(self):
-        """Apply smooth resize with scaling (only for WM-initiated resizes)."""
+        """Rebuild the frame at the window's exact size, then resize the
+        embedded video so flex-display reflows Android to the same size."""
         if not self.alive:
             return
         self._resize_job = None
@@ -1017,26 +1083,17 @@ class FramedMirror:
         nh = self.root.winfo_height()
         if nw <= 1 or nh <= 1:
             return
-        
-        # Compute scale factor
-        scale_w = nw / self.art.width
-        scale_h = nh / self.art.height
-        scale = min(scale_w, scale_h)
-        # Don't rescale if change is tiny
-        if abs(scale - self._last_scale) < 0.02:
+        if (nw, nh) == (self.art.width, self.art.height):
             return
-        self._last_scale = scale
-        
-        # Recompute frame art at new height - scales naturally from phone to tablet proportions
+
         try:
-            new_h = int(self.art.height * scale)
-            aspect = _device_aspect(self.serial, self.binary)
-            self.art = FrameArt(self._original_frame, new_h, screen_aspect=aspect)
-            # Update canvas
+            # Frame art fills the window exactly; extra width becomes a
+            # wider screen (tablet morph) while corners stay rounded.
+            self.art = FrameArt(self._original_frame, nh, width=nw)
             self.tkimg = ImageTk.PhotoImage(self.art.image())
             self.canvas.itemconfig(self.frame_item, image=self.tkimg)
-            self.canvas.config(width=self.art.width, height=self.art.height)
-            # Reposition holder & overlay
+            self.canvas.config(width=nw, height=nh)
+            # Reposition video holder & mask overlay
             sx, sy = self.art.screen_pos
             sw, sh = self.art.screen_size
             self.holder.place(x=sx, y=sy, width=sw, height=sh)
@@ -1046,17 +1103,17 @@ class FramedMirror:
             self.overlay.config(width=sw, height=sh)
             self.overlay.place(x=sx, y=sy, width=sw, height=sh)
             self.overlay_mask = overlay_mask
-            # Reshape windows
+            # Clip the whole phone (body + screen) to the curved silhouette
             _shape_main(self.root, self.art.shape_mask(), self.art.input_mask())
             from PIL import Image as _Image
             empty = _Image.new("1", (sw, sh), 0)
             _shape_window(self.overlay.winfo_id(), self.overlay_mask, empty)
-            # Resize scrcpy window at screen position - triggers flex display
+            # The video is a child of the frame: size it inside the cut-out.
+            # This is what tells flex-display the new virtual display size.
             if self.scrcpy_wid:
-                fx = self.root.winfo_rootx()
-                fy = self.root.winfo_rooty()
-                print(f"[phone] Resizing scrcpy to {sw}x{sh} at ({fx+sx},{fy+sy})", flush=True)
-                self._position_scrcpy(fx + sx, fy + sy, sw, sh)
+                print(f"[phone] resize video to {sw}x{sh}", flush=True)
+                self._position_scrcpy(0, 0, sw, sh)
+            self._update_handles()
         except Exception as exc:
             print(f"[phone] flex resize failed: {exc}", flush=True)
 
@@ -1065,7 +1122,7 @@ class FramedMirror:
             _xdo("windowfocus", str(self.scrcpy_wid))
 
     def _position_scrcpy(self, x, y, w, h):
-        """Position scrcpy window at screen coordinates (glued to frame)."""
+        """Resize the embedded scrcpy window inside the frame's holder."""
         if not self.scrcpy_wid:
             return
         try:
