@@ -2,6 +2,17 @@
 
 A realistic, modern Android phone frame around a live scrcpy mirror. The video and frame are permanently glued as one window — move, resize, or close the frame and the mirror goes with it.
 
+## Download — ready to run (offline)
+
+Grab the self-contained **Full Offline Edition** from the [Releases page](https://github.com/franklinatongo-code/android-mirroring/releases/latest):
+
+- `full-sendable-offline-launch.zip` (81 MB)
+- `full-sendable-offline-launch.tar.gz` (59 MB)
+
+It bundles scrcpy 5.0.1, adb, a portable Python 3.12 with Tkinter/Pillow/python-xlib, and the frame artwork. Extract it, run `./install.sh`, then click **Android Mirror** — nothing is downloaded or installed at runtime. 64-bit Linux (X11 or Wayland/XWayland).
+
+The source install below is only needed if you want to modify the code.
+
 ## Screenshots
 
 | Overview | Close-up (corners & camera) |
@@ -25,8 +36,8 @@ A realistic, modern Android phone frame around a live scrcpy mirror. The video a
 ## Quick Start
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/android-mirror.git
-cd android-mirror
+git clone https://github.com/franklinatongo-code/android-mirroring.git
+cd android-mirroring
 ./install.sh
 ```
 
