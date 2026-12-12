@@ -109,6 +109,23 @@ Power practicals:
 ./bin/scrcx clip set "text" --paste     ...and paste it into the focused app right away
 ```
 
+### Pictures and notifications (MirrorLink)
+
+Install the companion app once, then the launcher starts the bridge by itself:
+
+```
+scripts/install-companion.sh             install/grant the app over adb (one time)
+./bin/scrcx link status                  connected? which mirror display?
+./bin/scrcx link test                    test picture + test notification
+./bin/scrcx link clipboard-image p.png   send one picture to the phone clipboard
+./bin/scrcx link reset                   clear a broken pairing
+```
+
+- Copy any picture on the PC → paste it on the phone (text clipboard is still scrcpy's).
+- Phone notifications appear on the PC with **Open chat** and **Dismiss**.
+  Open chat opens that conversation on the mirror and says *“Now in chat with …”*.
+- Details: `docs/COMPANION-LINK.md`.
+
 ---
 
 ## 5. Time machine (look back up to 5 minutes)
@@ -307,6 +324,7 @@ record start/stop + replay
 audio-play / audio-capture / record-video / camera
 push / pull / install / file A:/B:
 watch / mirror / gui / gui-app
+link start / stop / status / test / reset
 ```
 
 When in doubt: `./bin/scrcx <command> --help` — nothing destructive without an explicit flag.

@@ -1,0 +1,1481 @@
+"""MirrorLink PC bridge.
+
+Connects to the MirrorLink companion app on the phone through
+``adb forward tcp:27183 tcp:27183`` and provides:
+
+* PC clipboard images -> Android clipboard (paste in any app)
+* Android notifications -> native Linux notifications with an
+  "Open chat" action that opens the app on the mirror display
+
+Text clipboard stays handled by scrcpy; this module never touches it.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import os
+import queue
+import re
+import secrets
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import zlib
+
+try:
+    from .adb import adb, list_devices
+except ImportError:  # direct execution / bundled copy
+    from adb import adb, list_devices  # type: ignore
+
+STATE_DIR = os.path.expanduser("~/.local/state/scrcx")
+TOKEN_PATH = os.path.join(STATE_DIR, "link-token")
+PID_PATH = os.path.join(STATE_DIR, "link.pid")
+STATUS_PATH = os.path.join(STATE_DIR, "link-status.json")
+SOCKET_PATH = os.path.join(STATE_DIR, "link.sock")
+LOG_PATH = os.path.join(STATE_DIR, "link.log")
+ICON_DIR = os.path.join(STATE_DIR, "link-icons")
+SEEN_PATH = os.path.join(STATE_DIR, "link-seen.json")
+
+PKG = "com.franklin.mirrorlink"
+PORT = 27183
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_FRAME_BYTES = 32 * 1024 * 1024
+CLIPBOARD_MAX_BYTES = 8 * 1024 * 1024  # downscale above this
+AUTOPASTE = os.environ.get("SCRCX_CLIPBOARD_AUTOPASTE", "") == "1"
+
+
+# --------------------------------------------------------------------------
+# small helpers
+# --------------------------------------------------------------------------
+
+def _ensure_dirs():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    os.makedirs(ICON_DIR, exist_ok=True)
+
+
+def _timestamp():
+    return time.strftime("[%H:%M:%S]")
+
+
+def log(msg, path=LOG_PATH):
+    line = f"{_timestamp()} [link] {msg}"
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except Exception:
+        pass
+    try:
+        # The daemon's stdout already points at LOG_PATH; only echo when a
+        # human is watching (foreground) or explicitly asked.
+        if sys.stdout.isatty() or os.environ.get("SCRCX_LINK_VERBOSE") == "1":
+            print(line, flush=True)
+    except Exception:
+        pass
+
+
+def load_token():
+    _ensure_dirs()
+    env = os.environ.get("SCRCX_LINK_TOKEN", "").strip()
+    if env:
+        return env
+    try:
+        with open(TOKEN_PATH, "r", encoding="utf-8") as fh:
+            tok = fh.read().strip()
+            if tok:
+                return tok
+    except FileNotFoundError:
+        pass
+    tok = secrets.token_hex(24)
+    fd = os.open(TOKEN_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(tok)
+    return tok
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def write_json_atomic(path, payload):
+    _ensure_dirs()
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+    os.replace(tmp, path)
+
+
+def pick_serial(serial=None):
+    if serial:
+        return serial
+    devices = [d["serial"] for d in list_devices()]
+    if len(devices) == 1:
+        return devices[0]
+    if not devices:
+        raise SystemExit("No adb device connected. Connect the phone first.")
+    raise SystemExit(
+        "Multiple devices connected; pass --serial. Found: " + ", ".join(devices))
+
+
+def _adb(serial, *args, timeout=30):
+    return adb(*args, serial=serial, timeout=timeout)
+
+
+def _adb_quiet(serial, *args, timeout=30):
+    try:
+        return _adb(serial, *args, timeout=timeout)
+    except Exception:
+        return ""
+
+
+def app_installed(serial):
+    return PKG in _adb_quiet(serial, "shell", "pm", "path", PKG)
+
+
+def port_open(timeout=0.8):
+    try:
+        with socket.create_connection(("127.0.0.1", PORT), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_forward(serial):
+    out = _adb_quiet(serial, "forward", "--list")
+    if f"tcp:{PORT} tcp:{PORT}" not in out:
+        _adb(serial, "forward", f"tcp:{PORT}", f"tcp:{PORT}", timeout=10)
+
+
+def ensure_app(serial, logfn=log):
+    """Make sure the companion service is listening.
+
+    Starts MainActivity with the autostart extra when needed (the service
+    itself is not exported, so shell cannot start it directly).
+    """
+    if not app_installed(serial):
+        logfn("MirrorLink APK is not installed on the phone")
+        return False
+    if port_open():
+        return True
+    logfn("MirrorLink service is not listening; launching app")
+    _adb_quiet(serial, "shell", "am", "start", "-n",
+               f"{PKG}/.MainActivity", "--ez", "autostart", "true")
+    for _ in range(10):
+        time.sleep(0.5)
+        if port_open(0.4):
+            logfn("MirrorLink service is up")
+            return True
+    logfn("MirrorLink did not open its port; is notification access granted?")
+    return False
+
+
+def mime_for_name(name):
+    ext = os.path.splitext(name)[1].lower()
+    return {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+        ".bmp": "image/bmp",
+    }.get(ext, "image/png")
+
+
+def safe_name(name, fallback="clip.png"):
+    base = os.path.basename((name or "").replace("\\", "/"))
+    base = re.sub(r"[^A-Za-z0-9._-]", "_", base).strip() or fallback
+    if "." not in base:
+        base += os.path.splitext(fallback)[1] or ".png"
+    return base[:120]
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _run(cmd, timeout=10, binary=False):
+    try:
+        res = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        if binary:
+            return res.returncode, res.stdout
+        return res.returncode, res.stdout.decode("utf-8", "replace")
+    except Exception:
+        return 1, b"" if binary else ""
+
+
+# --------------------------------------------------------------------------
+# Android side
+# --------------------------------------------------------------------------
+
+def resolve_display_id(serial, cache=None, logfn=log):
+    """Return the scrcpy virtual display id, or None."""
+    if cache is not None and cache.get("value") and time.time() - cache.get("ts", 0) < 10:
+        return cache["value"]
+    did = None
+    out = _adb_quiet(serial, "shell", "dumpsys", "display", timeout=40)
+    for pat in (
+        r"mUniqueId=virtual:com\.android\.shell,2000,scrcpy",
+        r'uniqueId="virtual:com\.android\.shell,2000,scrcpy',
+        r'DisplayDeviceInfo\{"scrcpy"',
+    ):
+        for m in re.finditer(pat, out):
+            seg = out[m.start():m.start() + 4000]
+            lm = re.search(r"mCurrentLayerStack=(\d+)", seg)
+            if lm:
+                did = int(lm.group(1))
+                break
+        if did is not None:
+            break
+    if did is None:
+        out = _adb_quiet(serial, "shell", "dumpsys", "activity", "activities", timeout=40)
+        for m in re.finditer(
+                r"Display #(\d+) \(activities from top to bottom\):(.*?)"
+                r"(?=\n  Display #|\Z)", out, re.S):
+            if "SecondaryDisplayLauncher" in m.group(2):
+                did = int(m.group(1))
+                break
+    if did == 0:
+        did = None
+    if cache is not None:
+        cache["value"] = did
+        cache["ts"] = time.time()
+    return did
+
+
+def resolve_launcher(serial, pkg):
+    out = _adb_quiet(serial, "shell", "cmd", "package", "resolve-activity",
+                     "--brief", pkg, timeout=20)
+    for line in reversed(out.splitlines()):
+        line = line.strip()
+        if "/" in line and not line.startswith("priority") and " " not in line:
+            return line
+    return None
+
+
+def bring_app_to_display(serial, pkg, display_id, logfn=log):
+    if not display_id or not pkg:
+        return False
+    comp = resolve_launcher(serial, pkg)
+    if not comp:
+        logfn(f"cannot resolve launcher for {pkg}")
+        return False
+    _adb_quiet(serial, "shell", "am", "start", "--display", str(display_id),
+               "-a", "android.intent.action.MAIN",
+               "-c", "android.intent.category.LAUNCHER",
+               "-n", comp, timeout=20)
+    logfn(f"opened {comp} on display {display_id}")
+    return True
+
+
+def raise_mirror(logfn=log):
+    """Best-effort raise of the Tk mirror window (X11/XWayland)."""
+    if not shutil.which("xdotool"):
+        return
+    code, out = _run(["xdotool", "search", "--name", "Android Mirror"], timeout=4)
+    wids = [w for w in out.split() if w.strip().isdigit()]
+    if not wids:
+        return
+    _run(["xdotool", "windowactivate", "--sync", wids[-1]], timeout=4)
+
+
+# --------------------------------------------------------------------------
+# protocol client
+# --------------------------------------------------------------------------
+
+class TokenRejected(RuntimeError):
+    pass
+
+
+class LinkClient:
+    FRAME = struct.Struct(">I")
+
+    def __init__(self, serial, token, on_event, on_removed=None, logfn=log):
+        self.serial = serial
+        self.token = token
+        self.on_event = on_event
+        self.on_removed = on_removed
+        self.log = logfn
+        self.device = ""
+        self.pkg = ""
+        self.sock = None
+        self.alive = threading.Event()
+        self._reader = None
+        self._send_lock = threading.Lock()
+        self._cmd_lock = threading.Lock()
+        self._ack_q = queue.Queue()
+        self._closed = False
+
+    # -- frames ---------------------------------------------------------
+    def _recv_exact(self, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                return None
+            buf += chunk
+        return buf
+
+    def _read_frame(self):
+        hdr = self._recv_exact(4)
+        if hdr is None:
+            return None
+        (length,) = self.FRAME.unpack(hdr)
+        if length <= 0 or length > MAX_FRAME_BYTES:
+            raise ConnectionError(f"invalid frame length {length}")
+        body = self._recv_exact(length)
+        if body is None:
+            return None
+        return json.loads(body.decode("utf-8"))
+
+    def _write_frame(self, payload):
+        data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        if len(data) > MAX_FRAME_BYTES:
+            raise ValueError("frame too large")
+        with self._send_lock:
+            self.sock.sendall(self.FRAME.pack(len(data)) + data)
+
+    # -- connection -----------------------------------------------------
+    def connect(self, timeout=8):
+        self.sock = socket.create_connection(("127.0.0.1", PORT), timeout=timeout)
+        self.sock.settimeout(None)
+        self._write_frame({"t": "hello", "v": 1, "token": self.token})
+        frame = self._read_frame()
+        if frame is None:
+            raise ConnectionError("app closed the connection during handshake")
+        if frame.get("t") == "hello_ok":
+            self.device = frame.get("device", "")
+            self.pkg = frame.get("pkg", "")
+            self.alive.set()
+            self._reader = threading.Thread(
+                target=self._read_loop, name="link-reader", daemon=True)
+            self._reader.start()
+            return frame
+        if frame.get("t") == "ack" and frame.get("for") == "hello":
+            raise TokenRejected(frame.get("error") or "token rejected")
+        raise ConnectionError(f"unexpected handshake reply: {frame}")
+
+    def _read_loop(self):
+        try:
+            while not self._closed:
+                frame = self._read_frame()
+                if frame is None:
+                    break
+                t = frame.get("t")
+                if t == "ack":
+                    self._ack_q.put(frame)
+                elif t == "pong":
+                    self._ack_q.put({"t": "ack", "for": "pong", "ok": True})
+                elif t == "notification":
+                    try:
+                        self.on_event(frame)
+                    except Exception as exc:
+                        self.log(f"notification handler error: {exc}")
+                elif t == "notification_removed":
+                    if self.on_removed:
+                        try:
+                            self.on_removed(frame.get("key", ""))
+                        except Exception:
+                            pass
+                else:
+                    self.log(f"unknown frame: {t}")
+        except Exception as exc:
+            if not self._closed:
+                self.log(f"reader stopped: {exc}")
+        finally:
+            self.alive.clear()
+
+    def request(self, payload, ack_for, timeout=12):
+        if not self.alive.is_set():
+            raise ConnectionError("not connected")
+        with self._cmd_lock:
+            self._write_frame(payload)
+            deadline = time.time() + timeout
+            while True:
+                remain = deadline - time.time()
+                if remain <= 0:
+                    raise TimeoutError(f"no ack for {ack_for}")
+                try:
+                    ack = self._ack_q.get(timeout=remain)
+                except queue.Empty:
+                    raise TimeoutError(f"no ack for {ack_for}")
+                if ack.get("for") == ack_for:
+                    return ack
+                # stale ack from an earlier timeout: ignore
+
+    def ping(self, timeout=4):
+        return self.request({"t": "ping"}, "pong", timeout=timeout)
+
+    def send_image(self, name, mime, data, timeout=25):
+        b64 = base64.b64encode(data).decode("ascii")
+        return self.request({
+            "t": "clipboard_image",
+            "name": name,
+            "mime": mime,
+            "data_b64": b64,
+        }, "clipboard_image", timeout=timeout)
+
+    def send_text(self, text):
+        return self.request({"t": "clipboard_text", "text": text}, "clipboard_text")
+
+    def open_notification(self, key, display_id):
+        return self.request({
+            "t": "open_notification",
+            "key": key,
+            "display_id": int(display_id) if display_id else -1,
+        }, "open_notification", timeout=12)
+
+    def dismiss(self, key):
+        return self.request({"t": "dismiss_notification", "key": key},
+                            "dismiss_notification", timeout=8)
+
+    def paste_now(self):
+        return self.request({"t": "paste_now"}, "paste_now", timeout=8)
+
+    def close(self):
+        self._closed = True
+        self.alive.clear()
+        try:
+            if self.sock:
+                self.sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            if self.sock:
+                self.sock.close()
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------------------
+# notification presentation
+# --------------------------------------------------------------------------
+
+_ACTION_NAMES = ("open", "dismiss")
+
+
+class _Presented:
+    def __init__(self, key):
+        self.key = key
+        self.nid = None
+        self.proc = None
+        self.event = None
+        self.icon = None
+        self.created = time.time()
+        self.lock = threading.Lock()
+
+
+class SeenStore:
+    """Remembers what was already shown so USB reconnects do not re-spam."""
+
+    MAX_AGE = 24 * 3600
+
+    def __init__(self, path=SEEN_PATH):
+        self.path = path
+        self._lock = threading.Lock()
+        self._data = read_json(path, {}) or {}
+        self._dirty = False
+        self._stop = threading.Event()
+        threading.Thread(target=self._flusher, name="seen-flush",
+                         daemon=True).start()
+
+    def duplicate(self, key, digest):
+        now = time.time()
+        with self._lock:
+            rec = self._data.get(key)
+            return bool(rec and rec.get("sig") == digest
+                        and now - rec.get("ts", 0) < self.MAX_AGE)
+
+    def remember(self, key, digest):
+        now = time.time()
+        with self._lock:
+            self._data[key] = {"sig": digest, "ts": now}
+            if len(self._data) > 500:
+                oldest = sorted(self._data.items(), key=lambda kv: kv[1].get("ts", 0))
+                for k, _ in oldest[: len(self._data) - 400]:
+                    self._data.pop(k, None)
+            self._dirty = True
+
+    def _flusher(self):
+        while not self._stop.wait(2.0):
+            self.flush()
+
+    def flush(self):
+        with self._lock:
+            if not self._dirty:
+                return
+            data = dict(self._data)
+            self._dirty = False
+        try:
+            write_json_atomic(self.path, data)
+        except Exception:
+            pass
+
+
+class NotificationPresenter:
+    """Shows Android notifications through notify-send with actions."""
+
+    MAX_VISIBLE = 5
+
+    def __init__(self, on_open, on_dismiss, logfn=log):
+        self.on_open = on_open
+        self.on_dismiss = on_dismiss
+        self.log = logfn
+        self._items = {}
+        self._lock = threading.Lock()
+        self._icons = {}
+        self._last_sig = {}
+        self.seen = SeenStore()
+
+    # -- icon cache -----------------------------------------------------
+    def _icon_path(self, event):
+        b64 = event.get("icon_png_b64") or ""
+        if not b64:
+            return None
+        digest = sha(b64.encode("ascii"))[:16]
+        path = os.path.join(ICON_DIR, digest + ".png")
+        if os.path.exists(path):
+            return path
+        try:
+            data = base64.b64decode(b64)
+            with open(path, "wb") as fh:
+                fh.write(data)
+            return path
+        except Exception:
+            return None
+
+    # -- notify-send ----------------------------------------------------
+    def _spawn(self, args, item, wait=True):
+        proc = subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, bufsize=1)
+        item.proc = proc
+
+        def reader():
+            action = None
+            nid = None
+            try:
+                for line in proc.stdout:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if line.isdigit():
+                        nid = int(line)
+                        with item.lock:
+                            item.nid = nid
+                        continue
+                    if line in _ACTION_NAMES:
+                        action = line
+                    elif line != "Wait timeout expired":
+                        self.log(f"notify-send: {line}")
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+            if action and wait:
+                self._handle_action(item, action)
+
+        threading.Thread(target=reader, name="notify-reader", daemon=True).start()
+
+    def _close_nid(self, nid):
+        if not nid:
+            return
+        if shutil.which("gdbus"):
+            _run([
+                "gdbus", "call", "--session",
+                "--dest", "org.freedesktop.Notifications",
+                "--object-path", "/org/freedesktop/Notifications",
+                "--method", "org.freedesktop.Notifications.CloseNotification",
+                f"uint32 {int(nid)}",
+            ], timeout=4)
+
+    def _handle_action(self, item, action):
+        event = item.event or {}
+        with self._lock:
+            self._items.pop(item.key, None)
+        if action == "dismiss":
+            try:
+                self.on_dismiss(item.key)
+            except Exception:
+                pass
+            self._close_nid(item.nid)
+            return
+        if action != "open":
+            return
+        ok, mode = False, "failed"
+        try:
+            ok, mode = self.on_open(item.key, event)
+        except Exception as exc:
+            self.log(f"open failed: {exc}")
+        app = event.get("app") or "the app"
+        who = event.get("conversation") or event.get("title") or ""
+        if ok and mode == "chat":
+            body = f"Now in chat with {who}" if who else "Now in the chat"
+        elif ok and mode == "phone":
+            body = f"Opened {app} on the phone (mirror is off)"
+        elif ok:
+            body = f"Opened {app} in the mirror"
+        else:
+            body = "Could not open it - is the mirror running?"
+        self._toast(
+            "MirrorLink", body,
+            replace_id=item.nid, expire=6000, icon=item.icon,
+            app_name=app)
+
+    def _toast(self, title, body, replace_id=None, expire=4000,
+               icon=None, app_name="MirrorLink", urgency="normal"):
+        args = ["notify-send", "--app-name", app_name,
+                "--urgency", urgency, "--expire-time", str(expire)]
+        if replace_id:
+            args += ["--replace-id", str(replace_id)]
+        if icon:
+            args += ["--icon", icon]
+        args += [title, body]
+        subprocess.Popen(args, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+
+    def close_all(self):
+        self.seen.flush()
+        with self._lock:
+            items = list(self._items.values())
+            self._items.clear()
+        for item in items:
+            try:
+                if item.proc and item.proc.poll() is None:
+                    item.proc.kill()
+            except Exception:
+                pass
+            self._close_nid(item.nid)
+
+    # -- public ---------------------------------------------------------
+    def show(self, event):
+        pkg = event.get("pkg") or ""
+        if pkg in (PKG, "android", "com.android.systemui"):
+            return
+        category = (event.get("category") or "").lower()
+        ongoing = bool(event.get("ongoing"))
+        if ongoing and category not in ("msg", "call", "email", "social", "event"):
+            # media players, sync progress, ...
+            return
+        title = event.get("title") or ""
+        text = event.get("text") or ""
+        big = event.get("big_text") or ""
+        messages = event.get("messages") or []
+        if not text and messages:
+            last = messages[-1]
+            text = last.get("text") or ""
+        if not text and big:
+            text = big.splitlines()[0]
+        if not text:
+            return
+        app = event.get("app") or pkg or "App"
+        who = event.get("conversation") or title or app
+        headline = app if who == app else f"{app} · {who}"
+        body = text.strip()
+        if len(body) > 350:
+            body = body[:347] + "..."
+
+        sig = (headline, body, event.get("time"))
+        key = event.get("key") or headline
+        digest = sha(json.dumps(sig, default=str).encode("utf-8"))
+        if self.seen.duplicate(key, digest):
+            return
+        with self._lock:
+            if self._last_sig.get(key) == sig:
+                return
+            self._last_sig[key] = sig
+            old = self._items.get(key)
+            if old:
+                self._items.pop(key, None)
+        self.seen.remember(key, digest)
+        replace_id = None
+        if old:
+            try:
+                if old.proc and old.proc.poll() is None:
+                    old.proc.kill()
+            except Exception:
+                pass
+            replace_id = old.nid
+        item = _Presented(key)
+        item.event = event
+        item.icon = self._icon_path(event)
+        evicted = None
+        with self._lock:
+            self._items[key] = item
+            if len(self._items) > self.MAX_VISIBLE:
+                oldest = min(self._items.values(), key=lambda it: it.created)
+                if oldest is not item:
+                    evicted = self._items.pop(oldest.key, None)
+        if evicted:
+            try:
+                if evicted.proc and evicted.proc.poll() is None:
+                    evicted.proc.kill()
+            except Exception:
+                pass
+            self._close_nid(evicted.nid)
+
+        args = ["notify-send", "--app-name", app,
+                "--urgency", "low" if ongoing else "normal",
+                "--expire-time", "15000",
+                "--print-id", "--wait",
+                "--action=open=Open chat",
+                "--action=dismiss=Dismiss"]
+        if replace_id:
+            args += ["--replace-id", str(replace_id)]
+        if item.icon:
+            args += ["--icon", item.icon]
+        args += [headline, body]
+        try:
+            self._spawn(args, item)
+        except Exception as exc:
+            self.log(f"notify-send failed: {exc}")
+
+    def removed(self, key):
+        with self._lock:
+            item = self._items.pop(key, None)
+        if not item:
+            return
+        try:
+            if item.proc and item.proc.poll() is None:
+                item.proc.kill()
+        except Exception:
+            pass
+        self._close_nid(item.nid)
+
+    def find(self, key):
+        with self._lock:
+            item = self._items.get(key)
+            return item.event if item else None
+
+    def keys(self):
+        with self._lock:
+            return list(self._items.keys())
+
+    def nid_for(self, key):
+        with self._lock:
+            item = self._items.get(key)
+            return item.nid if item else None
+
+    def simulate_action(self, key, action="open"):
+        with self._lock:
+            item = self._items.get(key)
+        if not item:
+            return False
+        self._handle_action(item, action)
+        return True
+
+
+# --------------------------------------------------------------------------
+# clipboard watcher
+# --------------------------------------------------------------------------
+
+class ClipboardWatcher(threading.Thread):
+    def __init__(self, daemon, interval=0.4):
+        super().__init__(name="clip-watch", daemon=True)
+        self.daemon_bridge = daemon
+        self.interval = interval
+        self._stop = threading.Event()
+        self._last = None
+
+    def stop(self):
+        self._stop.set()
+
+    def _wayland(self):
+        if not os.environ.get("WAYLAND_DISPLAY"):
+            return None
+        if not shutil.which("wl-paste"):
+            return None
+        code, types = _run(["wl-paste", "--list-types"], timeout=2)
+        if code != 0:
+            return None
+        for mime in ("image/png", "image/jpeg"):
+            if mime in types:
+                code, data = _run(["wl-paste", "--no-newline", "--type", mime],
+                                  timeout=4, binary=True)
+                if code == 0 and data:
+                    return mime, data
+        return None
+
+    def _x11(self):
+        if not os.environ.get("DISPLAY") or not shutil.which("xclip"):
+            return None
+        code, types = _run(
+            ["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"],
+            timeout=2)
+        if code != 0:
+            return None
+        for mime in ("image/png", "image/jpeg"):
+            if mime in types:
+                code, data = _run(
+                    ["xclip", "-selection", "clipboard", "-t", mime, "-o"],
+                    timeout=4, binary=True)
+                if code == 0 and data:
+                    return mime, data
+        return None
+
+    def _read(self):
+        got = self._wayland()
+        if got is None:
+            got = self._x11()
+        return got
+
+    def run(self):
+        while not self._stop.is_set():
+            try:
+                if self.daemon_bridge.connected():
+                    got = self._read()
+                    if got:
+                        mime, data = got
+                        digest = sha(data)
+                        if digest != self._last:
+                            self._last = digest
+                            self.daemon_bridge.send_clipboard_image(
+                                data, mime, "clip-" + time.strftime("%Y%m%d-%H%M%S"))
+            except Exception as exc:
+                log(f"clipboard watcher: {exc}")
+            self._stop.wait(self.interval)
+
+
+# --------------------------------------------------------------------------
+# daemon
+# --------------------------------------------------------------------------
+
+class BridgeDaemon:
+    def __init__(self, serial, token=None, logfn=log):
+        self.serial = serial
+        self.token = token or load_token()
+        self.log = logfn
+        self.client = None
+        self.stop_event = threading.Event()
+        self.presenter = NotificationPresenter(self.open_key, self.dismiss_key, logfn)
+        self._display_cache = {}
+        self._status_lock = threading.Lock()
+        self._status = {
+            "pid": os.getpid(),
+            "serial": serial,
+            "connected": False,
+            "device": "",
+            "pkg": "",
+            "since": None,
+            "last_event": None,
+            "last_error": None,
+            "display_id": None,
+            "images_sent": 0,
+            "notifications": 0,
+        }
+        self._write_status()
+        self.watcher = ClipboardWatcher(self)
+        self._last_app_probe = 0.0
+
+    # -- status ---------------------------------------------------------
+    def _write_status(self, **updates):
+        with self._status_lock:
+            self._status.update(updates)
+            payload = dict(self._status)
+        write_json_atomic(STATUS_PATH, payload)
+
+    def status(self):
+        with self._status_lock:
+            return dict(self._status)
+
+    def connected(self):
+        return bool(self.client and self.client.alive.is_set())
+
+    # -- lifecycle ------------------------------------------------------
+    def run(self):
+        _ensure_dirs()
+        write_json_atomic(PID_PATH, {
+            "pid": os.getpid(), "serial": self.serial, "started": time.time()})
+        self._write_status(connected=False, since=None)
+        control = ControlServer(self)
+        control.start()
+        self.watcher.start()
+        log(f"bridge started for {self.serial}")
+        backoff = 1.0
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    ensure_forward(self.serial)
+                    if not port_open():
+                        now = time.time()
+                        if now - self._last_app_probe > 60:
+                            self._last_app_probe = now
+                            ensure_app(self.serial, self.log)
+                    client = LinkClient(
+                        self.serial, self.token,
+                        self.on_notification, self.on_removed, self.log)
+                    client.connect()
+                    self.client = client
+                    self._write_status(
+                        connected=True, since=time.time(),
+                        device=client.device, pkg=client.pkg,
+                        last_error=None)
+                    log(f"connected to {client.device} ({client.pkg})")
+                    self._watch_loop(client)
+                except TokenRejected:
+                    self._write_status(
+                        connected=False,
+                        last_error="token rejected - reset pairing on the phone")
+                    log("token rejected. On the phone open MirrorLink and use "
+                        "'Reset pairing' (or run: scrcx link reset).")
+                    # keep running: the user may reset pairing while we wait
+                    self.stop_event.wait(5)
+                except Exception as exc:
+                    self._write_status(connected=False, last_error=str(exc))
+                    log(f"connect failed: {exc}")
+                    self.stop_event.wait(backoff)
+                    backoff = min(backoff * 2, 10.0)
+                    continue
+                finally:
+                    if self.client:
+                        self.client.close()
+                        self.client = None
+                    self._write_status(connected=False)
+                    backoff = 1.0
+        finally:
+            self.presenter.close_all()
+            control.stop()
+            self.watcher.stop()
+            for path in (PID_PATH, SOCKET_PATH):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            log("bridge stopped")
+
+    def _watch_loop(self, client):
+        last_ping = 0.0
+        while not self.stop_event.is_set() and client.alive.is_set():
+            time.sleep(1.0)
+            if time.time() - last_ping > 25:
+                last_ping = time.time()
+                try:
+                    client.ping(timeout=6)
+                except Exception as exc:
+                    log(f"ping failed: {exc}")
+                    break
+
+    def stop(self):
+        self.stop_event.set()
+
+    # -- notification events -------------------------------------------
+    def on_notification(self, event):
+        try:
+            self.presenter.show(event)
+        except Exception as exc:
+            log(f"presenter error: {exc}")
+        self._write_status(last_event=time.time(),
+                           notifications=self.status().get("notifications", 0) + 1)
+
+    def on_removed(self, key):
+        self.presenter.removed(key)
+
+    # -- actions --------------------------------------------------------
+    def open_key(self, key, event=None):
+        if not self.connected():
+            return False, "failed"
+        event = event or self.presenter.find(key) or {}
+        did = resolve_display_id(self.serial, self._display_cache, self.log)
+        self._write_status(display_id=did)
+        try:
+            ack = self.client.open_notification(key, did)
+        except Exception as exc:
+            log(f"open_notification failed: {exc}")
+            ack = {"ok": False, "error": str(exc)}
+        detail = ack.get("detail") or ""
+        if ack.get("ok") and detail == "pending-intent-display":
+            raise_mirror(self.log)
+            return True, "chat"
+        pkg = event.get("pkg") or ""
+        if ack.get("ok"):
+            # PendingIntent opened, but likely on the phone display.
+            if did and pkg:
+                bring_app_to_display(self.serial, pkg, did, self.log)
+                raise_mirror(self.log)
+                return True, "app"
+            # No mirror: the app opened on the phone itself.
+            return True, "phone"
+        # The app has no PendingIntent (e.g. cleared notification): try the
+        # launcher on the mirror display directly.
+        if did and pkg and bring_app_to_display(self.serial, pkg, did, self.log):
+            raise_mirror(self.log)
+            return True, "app"
+        log(f"open failed for {key}: {ack.get('error')}")
+        return False, "failed"
+
+    def dismiss_key(self, key):
+        if not self.connected():
+            return
+        try:
+            self.client.dismiss(key)
+        except Exception:
+            pass
+
+    def paste_now(self):
+        if not self.connected():
+            return False
+        try:
+            ack = self.client.paste_now()
+            return bool(ack.get("ok"))
+        except Exception:
+            return False
+
+    # -- clipboard ------------------------------------------------------
+    def _prepare_image(self, data, mime):
+        if len(data) <= CLIPBOARD_MAX_BYTES:
+            return data, mime
+        try:
+            from PIL import Image
+        except Exception:
+            if len(data) > MAX_IMAGE_BYTES:
+                raise ValueError("image is too large and Pillow is unavailable")
+            return data, mime
+        im = Image.open(io.BytesIO(data))
+        im.thumbnail((4096, 4096))
+        out = io.BytesIO()
+        if mime == "image/jpeg" or im.mode in ("RGB", "L"):
+            im.convert("RGB").save(out, format="JPEG", quality=88, optimize=True)
+            return out.getvalue(), "image/jpeg"
+        im.save(out, format="PNG", optimize=True)
+        return out.getvalue(), "image/png"
+
+    def send_clipboard_image(self, data, mime, name="clip.png", source="clipboard"):
+        if not self.connected():
+            return {"ok": False, "error": "not connected"}
+        try:
+            data, mime = self._prepare_image(data, mime)
+        except Exception as exc:
+            log(f"image rejected: {exc}")
+            return {"ok": False, "error": str(exc)}
+        if len(data) > MAX_IMAGE_BYTES:
+            log("image rejected: over 20 MiB")
+            return {"ok": False, "error": "over 20 MiB"}
+        ext = {"image/png": ".png", "image/jpeg": ".jpg",
+               "image/webp": ".webp", "image/gif": ".gif"}.get(mime)
+        if ext and not os.path.splitext(name)[1]:
+            name += ext
+        name = safe_name(name, "clip.png")
+        t0 = time.time()
+        try:
+            ack = self.client.send_image(name, mime, data)
+        except Exception as exc:
+            log(f"send image failed: {exc}")
+            return {"ok": False, "error": str(exc)}
+        if ack.get("ok"):
+            log(f"image {name} -> phone clipboard ({len(data)} bytes, "
+                f"{time.time() - t0:.2f}s)")
+            self._write_status(images_sent=self.status().get("images_sent", 0) + 1)
+            if source == "clipboard":
+                self.presenter._toast("MirrorLink", "Image copied to phone clipboard",
+                                      urgency="low", expire=2200)
+            if AUTOPASTE:
+                time.sleep(0.35)
+                self.paste_now()
+        else:
+            log(f"image rejected by app: {ack.get('error')}")
+        return ack
+
+    def send_image_file(self, path):
+        with open(path, "rb") as fh:
+            data = fh.read()
+        return self.send_clipboard_image(
+            data, mime_for_name(path), os.path.basename(path), "cli")
+
+    def notify_test(self):
+        return post_test_notification(self.serial)
+
+
+# --------------------------------------------------------------------------
+# local control socket (CLI -> daemon)
+# --------------------------------------------------------------------------
+
+class ControlServer(threading.Thread):
+    def __init__(self, daemon):
+        super().__init__(name="link-control", daemon=True)
+        self.daemon_bridge = daemon
+        self.sock = None
+        self._stop = threading.Event()
+
+    def start(self):
+        _ensure_dirs()
+        try:
+            os.unlink(SOCKET_PATH)
+        except OSError:
+            pass
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.bind(SOCKET_PATH)
+        os.chmod(SOCKET_PATH, 0o600)
+        s.listen(8)
+        s.settimeout(1.0)
+        self.sock = s
+        super().start()
+
+    def run(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _handle(self, conn):
+        try:
+            conn.settimeout(30)
+            buf = b""
+            while b"\n" not in buf:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    return
+                buf += chunk
+            line = buf.split(b"\n", 1)[0]
+            req = json.loads(line.decode("utf-8"))
+            cmd = req.get("cmd")
+            d = self.daemon_bridge
+            if cmd == "status":
+                reply = {"ok": True, "status": d.status(), "live": d.connected()}
+            elif cmd == "keys":
+                reply = {"ok": True, "keys": d.presenter.keys()}
+            elif cmd == "nid":
+                reply = {"ok": True,
+                         "nid": d.presenter.nid_for(req.get("key", ""))}
+            elif cmd == "send-image":
+                reply = d.send_image_file(req["path"])
+            elif cmd == "open-key":
+                ok, mode = d.open_key(req.get("key", ""), req.get("event"))
+                reply = {"ok": ok, "detail": mode}
+            elif cmd == "simulate-open":
+                reply = {"ok": d.presenter.simulate_action(
+                    req.get("key", ""), "open")}
+            elif cmd == "force-show":
+                d.presenter.show(req.get("event") or {})
+                reply = {"ok": True}
+            elif cmd == "notify-test":
+                reply = d.notify_test()
+            elif cmd == "paste":
+                reply = {"ok": d.paste_now()}
+            elif cmd == "stop":
+                reply = {"ok": True}
+                conn.sendall(json.dumps(reply).encode() + b"\n")
+                d.stop()
+                return
+            else:
+                reply = {"ok": False, "error": "unknown command"}
+            conn.sendall(json.dumps(reply).encode("utf-8") + b"\n")
+        except Exception as exc:
+            try:
+                conn.sendall(json.dumps({"ok": False, "error": str(exc)}).encode() + b"\n")
+            except Exception:
+                pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def stop(self):
+        self._stop.set()
+        try:
+            if self.sock:
+                self.sock.close()
+        except Exception:
+            pass
+
+
+def control_call(payload, timeout=40):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(SOCKET_PATH)
+    s.sendall(json.dumps(payload).encode("utf-8") + b"\n")
+    buf = b""
+    while b"\n" not in buf:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    return json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+
+
+# --------------------------------------------------------------------------
+# command-line entry points
+# --------------------------------------------------------------------------
+
+def daemon_pid():
+    info = read_json(PID_PATH, {}) or {}
+    pid = int(info.get("pid") or 0)
+    if pid <= 0:
+        return 0
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return 0
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            cmd = fh.read().decode("utf-8", "replace")
+        if "scrcx.companion" not in cmd:
+            return 0
+    except Exception:
+        pass
+    return pid
+
+
+def start(serial, foreground=False):
+    _ensure_dirs()
+    token = load_token()
+    if not app_installed(serial):
+        print(f"MirrorLink ({PKG}) is not installed on {serial}.")
+        print("Install it first: scripts/install-companion.sh")
+        return 1
+    pid = daemon_pid()
+    if pid:
+        print(f"MirrorLink bridge already running (pid {pid}).")
+        print_status(serial)
+        return 0
+    if foreground:
+        BridgeDaemon(serial, token).run()
+        return 0
+    ensure_forward(serial)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = root + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    with open(LOG_PATH, "ab") as logf:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "scrcx.companion", "serve", "--serial", serial],
+            cwd=root, env=env, stdout=logf, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, start_new_session=True)
+    for _ in range(20):
+        time.sleep(0.25)
+        if daemon_pid() or os.path.exists(SOCKET_PATH):
+            break
+    if daemon_pid():
+        print(f"MirrorLink bridge started (pid {proc.pid}); log: {LOG_PATH}")
+        time.sleep(0.4)
+        print_status(serial)
+        return 0
+    print("Bridge failed to start; see log:", LOG_PATH)
+    return 1
+
+
+def stop(serial=None):
+    try:
+        control_call({"cmd": "stop"}, timeout=3)
+    except Exception:
+        pass
+    pid = daemon_pid()
+    if not pid:
+        print("MirrorLink bridge is not running.")
+        return 0
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+    for _ in range(30):
+        time.sleep(0.15)
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            break
+    else:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    for path in (PID_PATH, SOCKET_PATH):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    print("MirrorLink bridge stopped.")
+    return 0
+
+
+def print_status(serial=None):
+    pid = daemon_pid()
+    status = read_json(STATUS_PATH, {}) or {}
+    if not pid:
+        print("MirrorLink bridge: stopped")
+    else:
+        print(f"MirrorLink bridge: running (pid {pid})")
+    if status:
+        print(f"  device:      {status.get('device') or '-'}")
+        print(f"  connected:   {'yes' if status.get('connected') else 'no'}")
+        print(f"  display id:  {status.get('display_id') or '-'}")
+        print(f"  images sent: {status.get('images_sent', 0)}")
+        print(f"  notes seen:  {status.get('notifications', 0)}")
+        if status.get("last_error"):
+            print(f"  last error:  {status['last_error']}")
+    if serial and pid:
+        did = resolve_display_id(serial)
+        print(f"  mirror display now: {did if did is not None else 'not running'}")
+    return 0 if pid else 1
+
+
+def one_shot_image(serial, path):
+    if not os.path.exists(path):
+        print("No such file:", path)
+        return 1
+    if os.path.exists(SOCKET_PATH) and daemon_pid():
+        try:
+            reply = control_call({"cmd": "send-image", "path": os.path.abspath(path)})
+            print(json.dumps(reply, indent=2))
+            return 0 if reply.get("ok") else 1
+        except Exception as exc:
+            print("daemon call failed, falling back to direct send:", exc)
+    if not ensure_app(serial):
+        return 1
+    token = load_token()
+    client = LinkClient(serial, token, lambda ev: None)
+    client.connect()
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        ack = client.send_image(os.path.basename(path), mime_for_name(path), data)
+        print(json.dumps(ack, indent=2))
+        return 0 if ack.get("ok") else 1
+    finally:
+        client.close()
+
+
+def post_test_notification(serial, text="MirrorLink test notification from the PC"):
+    _adb_quiet(serial, "shell", "cmd", "notification", "post",
+               "-S", "bigtext", "-t", "MirrorLink",
+               "mirrorlink-test", text, timeout=15)
+    return {"ok": True, "detail": "notification posted"}
+
+
+def make_test_png(width=480, height=270):
+    """Small gradient PNG without external libraries."""
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        for x in range(width):
+            raw += bytes((30 + (x * 200 // width),
+                          60 + (y * 150 // height),
+                          180, 255))
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+            + chunk(b"IEND", b""))
+
+
+def test(serial):
+    ok = True
+    ensure_forward(serial)
+    if not ensure_app(serial):
+        return 1
+    # image through the daemon when available, otherwise direct
+    if os.path.exists(SOCKET_PATH) and daemon_pid():
+        try:
+            reply = control_call({"cmd": "send-image",
+                                  "path": _write_test_image()})
+            print("image:", json.dumps(reply))
+            ok = ok and bool(reply.get("ok"))
+            reply = control_call({"cmd": "notify-test"})
+            print("notification:", json.dumps(reply))
+        except Exception as exc:
+            print("daemon test failed:", exc)
+            ok = False
+    else:
+        token = load_token()
+        client = LinkClient(serial, token, lambda ev: None)
+        client.connect()
+        try:
+            ack = client.send_image("mirrorlink-test.png", "image/png",
+                                    make_test_png())
+            print("image:", json.dumps(ack))
+            ok = ok and bool(ack.get("ok"))
+        finally:
+            client.close()
+        _adb_quiet(serial, "shell", "cmd", "notification", "post",
+                   "-S", "bigtext", "-t", "MirrorLink",
+                   "mirrorlink-test", "MirrorLink test notification", timeout=15)
+    if not os.path.exists(SOCKET_PATH):
+        print("(bridge not running: notifications are not mirrored)")
+    return 0 if ok else 1
+
+
+def _write_test_image():
+    path = os.path.join(STATE_DIR, "mirrorlink-test.png")
+    with open(path, "wb") as fh:
+        fh.write(make_test_png())
+    return path
+
+
+def reset_pairing(serial):
+    stop(serial)
+    _adb_quiet(serial, "shell", "pm", "clear", PKG, timeout=20)
+    _adb_quiet(serial, "shell", "am", "start", "-n", f"{PKG}/.MainActivity",
+               "--ez", "autostart", "true", timeout=20)
+    print("Pairing cleared. Start the bridge again; it will pair on first hello.")
+    return 0
+
+
+def serve(serial):
+    daemon = BridgeDaemon(serial)
+    def _sig(_signum, _frame):
+        daemon.stop()
+    signal.signal(signal.SIGTERM, _sig)
+    signal.signal(signal.SIGINT, _sig)
+    daemon.run()
+    return 0
+
+
+def main(argv=None):
+    import argparse
+    p = argparse.ArgumentParser(prog="scrcx.companion")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("serve")
+    s.add_argument("--serial", required=True)
+    s = sub.add_parser("start")
+    s.add_argument("--serial")
+    s.add_argument("--foreground", action="store_true")
+    s = sub.add_parser("stop")
+    s.add_argument("--serial")
+    s = sub.add_parser("status")
+    s.add_argument("--serial")
+    s = sub.add_parser("test")
+    s.add_argument("--serial")
+    s = sub.add_parser("clipboard-image")
+    s.add_argument("path")
+    s.add_argument("--serial")
+    s = sub.add_parser("reset")
+    s.add_argument("--serial")
+    args = p.parse_args(argv)
+    serial = pick_serial(getattr(args, "serial", None)) if args.cmd != "serve" else args.serial
+    if args.cmd == "serve":
+        return serve(serial)
+    if args.cmd == "start":
+        return start(serial, foreground=args.foreground)
+    if args.cmd == "stop":
+        return stop(serial)
+    if args.cmd == "status":
+        return print_status(serial)
+    if args.cmd == "test":
+        return test(serial)
+    if args.cmd == "clipboard-image":
+        return one_shot_image(serial, args.path)
+    if args.cmd == "reset":
+        return reset_pairing(serial)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

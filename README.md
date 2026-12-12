@@ -1,153 +1,173 @@
 # Android Mirror
 
-A realistic, modern Android phone frame around a live scrcpy mirror. The video and frame are permanently glued as one window — move, resize, or close the frame and the mirror goes with it.
+<p align="center">
+  <img src="docs/banner-light.svg#gh-light-mode-only" alt="scrcx banner" width="100%" height="auto"/>
+  <img src="docs/banner-dark.svg#gh-dark-mode-only" alt="scrcx banner (dark)" width="100%" height="auto"/>
+</p>
+
+<p align="center">
+  <b>A realistic, modern phone frame around a live scrcpy mirror — frame + video glued as one movable, resizable window.</b>
+</p>
+
+<p align="center">
+  <a href="https://github.com/franklinatongo-code/android-mirroring/releases/latest"><img src="https://img.shields.io/github/release/franklinatongo-code/android-mirroring.svg?label=Latest%20Release&color=0969da"/></a>
+  <a href="https://github.com/franklinatongo-code/android-mirroring/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green"/></a>
+  <img src="https://img.shields.io/badge/Linux-supported-0969da"/>
+  <img src="https://img.shields.io/badge/Wayland%2FX11-supported-0969da"/>
+  <img src="https://img.shields.io/badge/Offline-ready-8250df"/>
+  <img src="https://img.shields.io/badge/Python-3.8+-blue"/>
+</p>
+
+<p align="center">
+  <a href="#watch-it">Watch demo</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#mirrorlink-pictures--notifications">MirrorLink</a> ·
+  <a href="#manual">Manual</a>
+</p>
+
+---
+
+## Watch it
+
+<p align="center">
+  <img src="docs/demo-preview.gif" alt="Android Mirror demo" width="720"/>
+</p>
+
+**[Full demo screencast](docs/demo.mp4)** (110 s): mirror launch, drag & drop sharing into apps, PC picture → phone clipboard, and MirrorLink notifications with **Open chat** / **Dismiss**.
+
+---
 
 ## Download — ready to run (offline)
 
-Grab the self-contained **Full Offline Edition** from the [Releases page](https://github.com/franklinatongo-code/android-mirroring/releases/latest):
+Grab the self-contained **Full Offline Edition**. Nothing is downloaded or installed at runtime:
 
-- `full-sendable-offline-launch.zip` (81 MB)
-- `full-sendable-offline-launch.tar.gz` (59 MB)
+| Format | Size | Checksum |
+|--------|------|----------|
+| `full-sendable-offline-launch.zip` | ~102 MB | `61d91b14…` |
+| `full-sendable-offline-launch.tar.gz` | ~79 MB | `02fce207…` |
+
+Get it from the **[Releases page](https://github.com/franklinatongo-code/android-mirroring/releases/latest)**.
 
 It bundles scrcpy 5.0.1, adb, a portable Python 3.12 with Tkinter/Pillow/python-xlib, and the frame artwork. Extract it, run `./install.sh`, then click **Android Mirror** — nothing is downloaded or installed at runtime. 64-bit Linux (X11 or Wayland/XWayland).
 
-The source install below is only needed if you want to modify the code.
-
-## Screenshots
-
-| Overview | Close-up (corners & camera) |
-|----------|----------------------------|
-| ![Overview](docs/screenshots/frame-overview.png) | ![Close-up](docs/screenshots/frame-closeup.png) |
-
-| Dragging the window | App menu entry |
-|---------------------|----------------|
-| ![Drag](docs/screenshots/frame-drag.png) | ![Menu](docs/screenshots/frame-menu.png) |
+---
 
 ## Features
 
-- **Modern AVD-style frame** — Pixel 9 (default), Pixel 8, or Pixel 3a art with thin bezels, rounded screen corners, and punch-hole camera
-- **Perfect alignment** — Screen content fits exactly inside the cut-out (compresses artwork's middle band to match 18.5:9 phone aspect)
-- **One window** — Frame and video are X11-reparented; they move, raise, and close together
-- **Low latency** — Uses the real `scrcpy` binary with software decoding (`--hwdec=disabled`)
-- **PC audio** — Phone sound plays on your speakers (AAC → FLAC → raw fallback, cached per device)
-- **Movable** — Drag anywhere on the frame to reposition
-- **Drag & drop sharing** — Drop a photo, video, or document on the mirror: it is copied to `TEMP` and shared straight into the app that is open on the phone (WhatsApp, Instagram, ChatGPT, Claude, Telegram, …)
-- **Keyboard focus** — Managed window (not override-redirect) so shortcuts like `Alt+H` (Home) work
+| | |
+|---|---|
+| 🖼️ **Modern phone frame** | Pixel 9 (default), Pixel 8, or Pixel 3a art with thin bezels, rounded screen corners, punch-hole camera |
+| 🔗 **Frame + video = one window** | X11-reparented so dragging never leaves video behind |
+| 📱 **Flex display** | Widen the window → Android reflows to tablet proportions |
+| 🔊 **PC audio** | AAC → FLAC → raw fallback, cached per device |
+| 🖱️ **Drag & drop sharing** | Drop a photo/video/document onto the mirror → shared into the app open on the phone |
+| 🖼️ **PC picture → phone clipboard** | Copy an image on the PC, paste it inside any app on the mirror |
+| 📢 **Phone notifications on PC** | Native desktop notifications with **Open chat** and **Dismiss** |
+| ⌨️ **Keyboard focus** | Managed window — shortcuts like `Alt+H` (Home) just work |
+| 🔒 **Fully offline** | USB/localhost only; no network or cloud |
 
-## Quick Start
+---
+
+## Quick start
 
 ```bash
+# Clone
 git clone https://github.com/franklinatongo-code/android-mirroring.git
 cd android-mirroring
+
+# Install desktop icons
 ./install.sh
+
+# Then click "Android Mirror" — or run from terminal:
+./bin/scrcpy-launcher
 ```
 
-Then click **Android Mirror** in your app menu or on your desktop.
+**Requirements:** Linux with X11 (Wayland via XWayland), `adb` in PATH, Android phone connected via USB with USB debugging enabled, and accept the authorization prompt on the phone.
 
-### Requirements
-
-- Linux with X11 (works on Wayland via XWayland)
-- `adb` in PATH
-- Android phone connected via USB with **USB debugging enabled**
-- Accept the USB debugging authorization prompt on the phone
-
-First run downloads scrcpy v5.0.1 (~20 MB) automatically.
-
-## Usage
-
-```bash
-# Run directly (after install)
-./bin/scrcpy-launcher
-
-# With options
-./bin/scrcpy-launcher [frame] [height] [serial]
+**Options:**
+```
 ./bin/scrcpy-launcher pixel_8 900
 ./bin/scrcpy-launcher pixel_3a 80% SERIAL123
+./bin/scrcpy-launcher --app yt          # YouTube in its own window
+./bin/scrcpy-launcher --no-link         # disable MirrorLink bridge for this run
 ```
 
-**Frames:** `pixel_9` (default), `pixel_8`, `pixel_3a`  
-**Height:** pixels (e.g., `900`) or percentage of screen height (e.g., `90%`)
+---
 
-### Keyboard Shortcuts (when window focused)
+## MirrorLink — pictures & notifications
 
-- `Alt+H` — Home
-- `Alt+B` — Back
-- `Alt+R` — Recents
-- `Ctrl+Q` / `Escape` — Close window
+A small companion app (**MirrorLink**, bundled at `companion/mirrorlink.apk`) adds two things on top of the mirror:
 
-### Mouse
+### 📷 PC clipboard pictures → phone
+Copy any image on the PC (`Ctrl+C` in a browser, screenshot tool, …). On the mirrored phone, long-press a text field and **Paste** — the image is there. Text clipboard is still handled by scrcpy and is untouched.
 
-- Click/tap on screen → taps phone
-- Drag on screen → swipes phone
-- Drag on frame border → moves entire window
+### 📢 Phone notifications → desktop
+Every phone notification appears on the PC with two buttons:
 
-### Drag & Drop (files and folders)
+| Action | What happens |
+|--------|--------------|
+| **Open chat** | Opens that conversation on the mirror display → toast reads **"Now in chat with …"** |
+| **Dismiss** | Also clears the notification on the phone |
 
-Drop a file from your desktop straight onto the mirror:
+Install once (phone connected, USB debugging on):
 
-- The file is copied to `/sdcard/TEMP` on the phone.
-- It is then shared **into the app currently open on the mirrored screen** using the normal Android share intent, with a temporary read grant. WhatsApp opens its contact picker with the image attached; ChatGPT attaches it to the composer; Claude attaches PDFs, text and office documents; Instagram opens its share sheet.
-- No app picker appears when the foreground app accepts that kind of file. If it does not, Android's share chooser is the fallback.
-- Dropping a folder copies the whole folder to `TEMP`. Android has no "share a folder" intent, so folders are not auto-attached.
-- Dropping an `.apk` installs it.
-- `TEMP` is a staging folder: if a file or folder with the same name already exists there, the drop is stored as `name-YYYYmmdd-HHMMSS.ext` instead of overwriting it.
-- Everything the mirror puts in `TEMP` is **deleted automatically 15 minutes after the drop** — files and folders alike — so repeated drops do not fill the phone. Your own files in `TEMP` are never touched. Set `SCRCX_DND_KEEP_SECONDS` before launching to change the grace period.
-- Files with an unknown extension that contain text are attached as `text/plain` (the provider copy gets a `.txt` name so apps can read it).
-- Typical photo drop-to-app time is ~0.3 s; large videos take as long as the copy itself.
-
-> Sharing needs the phone to be unlocked (the mirror already is) and the bundled `adb` connection to be authorized.
-
-## How It Works
-
-1. **Launcher** (`bin/scrcpy-launcher`) ensures scrcpy is downloaded, finds the device, and invokes the Python viewer.
-2. **Viewer** (`scrcx/phone.py`) loads the frame art, creates a shaped Tk window, and launches `scrcpy-real` with `--window-borderless` and exact screen dimensions.
-3. **Reparenting** — The scrcpy X11 window is reparented into a container inside the Tk frame using `XReparentWindow`, then forced to `(0,0)` with repeated geometry enforcement (SDL3 repositions after reparent).
-4. **Shaping** — The frame window gets a bounding/input shape matching the phone silhouette. A second shaped overlay draws rounded screen corners and the camera cutout *above* the video.
-5. **Audio** — Tries AAC (OMX.google.aac.encoder) first, falls back to FLAC, then raw, then no-audio; winner cached in `~/.local/state/scrcx/audio-<serial>.json`.
-6. **Drag & drop** — An X RECORD listener sees the XDND messages KWin delivers to the Tk toplevel and fetches `text/uri-list`. The file is pushed with the bundled `adb`, copied into the shell app's FileProvider, and sent with `ACTION_SEND` to the package that owns the virtual display's top activity. Passing the content URI as both intent data and `EXTRA_STREAM` is what grants read access to apps without media permissions.
-
-## Project Structure
-
-```
-android-mirror/
-├── bin/
-│   ├── scrcpy-launcher      # Main entry point (downloads scrcpy, runs viewer)
-│   └── install.sh           # Creates desktop entry + desktop shortcut
-├── frames/
-│   ├── pixel_9/             # Default modern frame (back.webp, mask.webp, layout)
-│   ├── pixel_8/             # Alternate modern frame
-│   └── pixel_3a/            # Legacy 18.5:9 frame
-├── scrcx/
-│   ├── phone.py             # Framed mirror viewer (Tk + Xlib)
-│   ├── dnd.py               # Desktop drag & drop listener + push/share
-│   ├── cli.py               # scrcx CLI (see, tap, app-window, etc.)
-│   └── ...                  # Other scrcx modules
-├── install.sh               # Installer (run this)
-└── README.md
+```bash
+scripts/install-companion.sh
 ```
 
-## Frame Art Credits
+Then just launch the mirror — the PC bridge starts automatically whenever the app is installed. Manual control:
 
-- Pixel 8/9 artwork extracted from Android Studio AVD device definitions
-- Licensed under the Android Open Source Project (Apache 2.0)
-- See `frames/README.md` for details
+```bash
+./bin/scrcx link status   # connected? which mirror display?
+./bin/scrcx link test     # test picture + test notification
+./bin/scrcx link stop
+```
 
-## Troubleshooting
+Full guide: **[docs/COMPANION-LINK.md](docs/COMPANION-LINK.md)** — permissions, troubleshooting, auto-paste, security notes.
 
-**Window invisible / not in app menu**  
-Run `update-desktop-database ~/.local/share/applications` and log out/in.
+---
 
-**Keyboard shortcuts don't work**  
-Click the frame first to focus it. The window uses `_NET_WM_WINDOW_TYPE_NORMAL` with Motif hints to remove decorations while keeping focus ability.
+## Screenshots
 
-**Green/corrupt video**  
-Hardware decoding is disabled (`--hwdec=disabled`). If you modified flags, ensure this stays off.
+<p align="center">
+  <a href="docs/screenshots/frame-overview.png"><img src="docs/screenshots/frame-overview.png" alt="Overview" width="320"/></a>
+  <a href="docs/screenshots/frame-closeup.png"><img src="docs/screenshots/frame-closeup.png" alt="Close-up" width="320"/></a>
+</p>
 
-**Audio not playing**  
-Check `pactl list sink-inputs` for `application.name = "scrcpy"`. Try `./bin/scrcpy-launcher pixel_9 900 --no-audio` to test video only.
+<p align="center">
+  <a href="docs/screenshots/frame-drag.png"><img src="docs/screenshots/frame-drag.png" alt="Dragging" width="320"/></a>
+  <a href="docs/screenshots/frame-menu.png"><img src="docs/screenshots/frame-menu.png" alt="App menu" width="320"/></a>
+</p>
 
-**Device unauthorized**  
-Reconnect USB, enable USB debugging on phone, accept the RSA fingerprint prompt.
+---
+
+## Project structure
+
+```
+android-mirroring/
+├── bin/                         # scrcpy-launcher, scrcx CLI entry point
+├── companion/                   # MirrorLink Android APK (bundled)
+├── docs/                        # banners, demo gif/mp4, screenshots
+├── scripts/                     # install-companion.sh, run-companion.sh
+├── scrcx/                       # Python modules (phone, dnd, companion, cli, …)
+├── frames/                      # Pixel 9 / 8 / 3a frame artwork
+├── tests/                       # e2e video tests
+├── vendor/                      # scrcpy-server
+├── README.md                    # this file
+├── MANUAL.md                    # full user manual
+├── COMPANION-LINK.md            # MirrorLink pictures + notifications guide
+├── install.sh                   # creates desktop entries + icons
+└── LICENSE                      # MIT
+```
+
+---
+
+## Manual
+
+For the complete command reference (`scrcx see/tap/text/clip`, sessions, rewind, audio, camera, HID, …), see **[MANUAL.md](MANUAL.md)**.
+
+---
 
 ## License
 

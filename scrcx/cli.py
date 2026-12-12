@@ -1040,6 +1040,41 @@ def cmd_pull(args):
     out({"ok": True, "pulled": [args.remote, args.local]})
 
 
+def cmd_link(args):
+    from . import companion
+
+    serial = resolve_serial(args)
+    action = args.action
+    if action == "start":
+        rc = companion.start(serial, foreground=args.foreground)
+    elif action == "stop":
+        rc = companion.stop(serial)
+    elif action == "status":
+        rc = companion.print_status(serial)
+    elif action == "test":
+        rc = companion.test(serial)
+    elif action == "clipboard-image":
+        if not args.file:
+            raise RuntimeError("clipboard-image needs an image file")
+        rc = companion.one_shot_image(serial, args.file)
+    elif action == "notify-test":
+        out(companion.post_test_notification(serial))
+        rc = 0
+    elif action == "open-key":
+        if not args.file:
+            raise RuntimeError("open-key needs a notification key")
+        if not companion.daemon_pid():
+            raise RuntimeError("bridge is not running (scrcx link start)")
+        out(companion.control_call({"cmd": "open-key", "key": args.file}))
+        rc = 0
+    elif action == "reset":
+        rc = companion.reset_pairing(serial)
+    else:
+        rc = 1
+    if rc:
+        sys.exit(rc)
+
+
 def cmd_api(args):
     serial = resolve_serial(args)
     if args.post:
@@ -1318,6 +1353,16 @@ def main(argv=None):
     q.add_argument("remote")
     q.add_argument("local")
     q.set_defaults(fn=cmd_pull)
+
+    q = sub.add_parser("link", help="MirrorLink bridge: clipboard images + PC notifications")
+    q.add_argument("action", choices=[
+        "start", "stop", "status", "test", "clipboard-image",
+        "notify-test", "open-key", "reset"])
+    q.add_argument("file", nargs="?", default=None,
+                   help="image path for clipboard-image, key for open-key")
+    q.add_argument("--foreground", action="store_true",
+                   help="run the bridge in this terminal (no daemon)")
+    q.set_defaults(fn=cmd_link)
 
     q = sub.add_parser("file")
     q.add_argument("spec", nargs=2)

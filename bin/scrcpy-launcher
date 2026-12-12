@@ -260,6 +260,7 @@ main() {
     local stay_awake=false
     local list_apps=false
     local auto_wifi=false
+    local link="auto"
 
     while [[ $# -gt 0 ]]; do
         case $1 in
@@ -270,6 +271,8 @@ main() {
             --app) app="${2:-}"; shift 2 ;;
             --stay-awake|--screen-off) stay_awake=true; shift ;;
             --auto-wifi) auto_wifi=true; shift ;;
+            --link) link=true; shift ;;
+            --no-link) link=false; shift ;;
             --list-apps) list_apps=true; shift ;;
             -*) log_err "Unknown option: $1"; exit 1 ;;
             *)
@@ -332,6 +335,23 @@ main() {
     [[ -n "${app_package}" ]] && args+=(--app-package "${app_package}")
     [[ "${stay_awake}" == "true" ]] && args+=(--power-off-on-close)
 
+    # MirrorLink bridge: clipboard images + phone notifications on the PC.
+    # Auto-on when the companion app is installed; --link / --no-link override.
+    if [[ "${link}" == "auto" ]]; then
+        if "${ADB_BIN}" -s "${serial}" shell pm path com.franklin.mirrorlink >/dev/null 2>&1; then
+            link=true
+        else
+            link=false
+        fi
+    fi
+    if [[ "${link}" == "true" ]]; then
+        log_info "Starting MirrorLink bridge (clipboard images + notifications)..."
+        if ! PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
+                "${PYTHON_BIN}" -m scrcx.companion start --serial "${serial}" >/dev/null 2>&1; then
+            log_warn "MirrorLink bridge did not start (run: ./bin/scrcx link status)"
+        fi
+    fi
+
     log_info "Starting ${app_package:+app }mirror for ${serial} (frame=${frame}, flex=${final_flex})..."
     export PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}"
     exec "${PYTHON_BIN}" -m scrcx.phone "${serial}" "${SCRCpy_REAL}" "${args[@]}" "$@"
@@ -352,6 +372,8 @@ Options:
   --app PKG           Launch specific app in flex mode (aliases: yt, ig, tw, wa, tg, dc, sp, nm, gm, maps, chrome)
   --stay-awake        Turn screen off when window closes (--power-off-on-close)
   --auto-wifi         Auto-connect to phone WiFi after USB auth
+  --link              Start MirrorLink bridge (auto by default when app installed)
+  --no-link           Do not start the MirrorLink bridge
   --list-apps         List installed user apps and exit
 
 Examples:
