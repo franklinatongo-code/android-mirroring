@@ -8,10 +8,12 @@ X11 *top-level* window, which Tk owns.  So we:
   (Tk still ignores them; we do not change the window or its input shape),
 * answer XdndStatus / XdndFinished and fetch ``text/uri-list`` ourselves.
 
-Dropped files and folders are pushed with the bundled adb to
-``/sdcard/Download``.  A single regular file is then shared with the Android
-app currently open on the mirrored virtual display using ACTION_SEND — the
-same intent the Android share sheet uses (e.g. WhatsApp's contact picker).
+Dropped files and folders are pushed with the bundled adb to ``/sdcard/TEMP``.
+A single regular file is then shared with the Android app currently open on
+the mirrored virtual display using ACTION_SEND — the same intent the Android
+share sheet uses (e.g. WhatsApp's contact picker).  Everything in TEMP is
+owned by the mirror and is deleted after a grace period, so drops never fill
+the phone's storage.
 """
 
 import json
@@ -30,7 +32,9 @@ from concurrent.futures import ThreadPoolExecutor
 from Xlib import X, display, protocol
 from Xlib.ext import record
 
-PUSH_DIR = "/sdcard/Download"
+# Dedicated staging folder.  It belongs to the mirror, so every file dropped
+# there can be removed on schedule without risking the user's own files.
+PUSH_DIR = "/sdcard/TEMP"
 CONTENT_AUTHORITY = "com.android.externalstorage.documents"
 # The system shell app exposes a FileProvider whose ``bugreports/`` root is
 # backed by device-encrypted storage.  Copying a dropped file there lets us
@@ -356,8 +360,9 @@ class PushManager:
         if not paths:
             return True
         try:
+            # -r so dropped folders are cleaned up too.
             res = self._shell(
-                "rm -f " + " ".join(shlex.quote(p) for p in paths),
+                "rm -rf " + " ".join(shlex.quote(p) for p in paths),
                 timeout=60)
             return res.returncode == 0
         except Exception as exc:
@@ -495,11 +500,11 @@ class PushManager:
         pushed = []
         for path, name in files:
             self._status(f"Sending {name}…")
-            ok, remote, detail, existed = self._push(path, name)
+            ok, remote, detail = self._push(path, name)
             if ok:
                 pushed.append({
                     "path": path, "name": name, "remote": remote,
-                    "dir": False, "detail": detail, "existed": existed,
+                    "dir": False, "detail": detail,
                 })
             else:
                 self._status(f"Could not send {name}: {detail}")
@@ -509,11 +514,11 @@ class PushManager:
         pushed_dirs = []
         for path, name in folders:
             self._status(f"Sending {name}…")
-            ok, remote, detail, existed = self._push(path, name)
+            ok, remote, detail = self._push(path, name)
             if ok:
                 pushed_dirs.append({
                     "path": path, "name": name, "remote": remote,
-                    "dir": True, "detail": detail, "existed": existed,
+                    "dir": True, "detail": detail,
                 })
             else:
                 self._status(f"Could not send {name}: {detail}")
@@ -553,51 +558,62 @@ class PushManager:
                 timeout=20)
             return "yes" in (res.stdout or "")
         except Exception:
-            # If the check fails, keep the file rather than risk deleting
-            # something that was already on the phone.
+            # If the check fails, assume the path is taken: better a
+            # timestamped copy than overwriting something already in TEMP.
             return True
 
     def _push(self, path, name):
         remote = f"{PUSH_DIR}/{name}"
-        existed = self._remote_exists(remote)
+        # TEMP also holds the user's own files, so never clobber a same-name
+        # file or folder: stage under a timestamped name instead.
+        if self._remote_exists(remote):
+            stem, ext = os.path.splitext(name)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            remote = f"{PUSH_DIR}/{stem}-{stamp}{ext}"
         self.log(f"[dnd] push {path} -> {remote}")
         started = time.time()
         try:
+            # TEMP may not exist yet (first drop, or the user cleared it).
+            self._shell(f"mkdir -p {shlex.quote(PUSH_DIR)}", timeout=20)
+        except Exception:
+            pass
+        try:
             res = self._adb(["push", path, remote], timeout=1800)
         except Exception as exc:
-            return False, remote, str(exc), existed
+            return False, remote, str(exc)
         text = ((res.stdout or "") + (res.stderr or "")).strip()
         if res.returncode != 0:
             last = text.splitlines()[-1] if text else f"exit {res.returncode}"
-            return False, remote, last, existed
+            return False, remote, last
         self.log(f"[dnd] pushed {name} in {time.time() - started:.2f}s")
-        return True, remote, text, existed
+        return True, remote, text
 
     def _finish_pushed(self, pushed):
         names = [p["name"] for p in pushed]
         if len(pushed) > 1:
-            self._status(f"Saved {len(pushed)} items to Download")
+            self._status(f"Saved {len(pushed)} items to TEMP")
         else:
             item = pushed[0]
             if item["dir"]:
                 count = self._count_files(item["path"])
                 extra = f" ({count} files)" if count else ""
-                self._status(f"{item['name']}/ saved to Download{extra}")
+                self._status(f"{item['name']}/ saved to TEMP{extra}")
             else:
-                self._status(f"{item['name']} saved to Download")
+                self._status(f"{item['name']} saved to TEMP")
+
+        # TEMP is exclusively our staging area, so schedule removal for every
+        # item we pushed — files and folders alike.  Provider copies are only
+        # created for files.
+        for item in pushed:
+            provider = (None if item["dir"]
+                        else f"{PROVIDER_ROOT}/"
+                        f"{self._provider_name(item['path'], item['name'])}")
+            self._schedule_cleanup(
+                item["remote"], provider, item["name"])
 
         files = [p for p in pushed if not p["dir"]]
         if not files:
             return
-        for item in files:
-            # Always remove the private FileProvider copy.  Remove the
-            # Download copy only if this drop created it; never delete a file
-            # that was already on the phone.
-            self._schedule_cleanup(
-                None if item.get("existed") else item["remote"],
-                f"{PROVIDER_ROOT}/{item['name']}",
-                item["name"],
-            )
         first = files[0]
         try:
             share_msg = self._share(first)
@@ -698,12 +714,14 @@ class PushManager:
         t_did = time.time() - t0
         if not did:
             self.log(f"[dnd] share {name}: mirror display not found")
-            return f"{name} → Download (share unavailable)"
+            return f"{name} → TEMP (share unavailable)"
         t0 = time.time()
         mime = _mime(path)
+        provider_name = self._provider_name(path, name)
         with ThreadPoolExecutor(max_workers=2) as pool:
             pkg_future = pool.submit(self._foreground_package, did)
-            uri_future = pool.submit(self._share_uri, remote, mime, name)
+            uri_future = pool.submit(
+                self._share_uri, remote, mime, provider_name)
             pkg = pkg_future.result()
             uri = uri_future.result()
         t_prep = time.time() - t0
@@ -721,7 +739,7 @@ class PushManager:
                 cmd += f" -p {shlex.quote(target)}"
             return cmd
 
-        candidates = _mime_candidates(mime)
+        candidates = _mime_candidates(mime, path)
         self.log(
             f"[dnd] share {name}: display={did} app={pkg} mime={mime} uri={uri} "
             f"candidates={candidates} (display {t_did:.2f}s, prep {t_prep:.2f}s)")
@@ -732,7 +750,7 @@ class PushManager:
                     how = "exact" if candidate == mime else f"{candidate} fallback"
                     self.log(f"[dnd] shared {name} via {pkg} ({how}) "
                              f"in {time.time() - command_started:.2f}s")
-                    return f"{name} → Download • {_app_label(pkg)} share open"
+                    return f"{name} → TEMP • {_app_label(pkg)} share open"
                 self.log(f"[dnd] {pkg} did not accept {candidate}")
             # Same-app delivery failed: last resort is the system chooser,
             # preferring a generic type if the exact one matched nothing.
@@ -740,15 +758,27 @@ class PushManager:
                 if self._am_ok(intent(candidate)):
                     self.log(f"[dnd] shared {name} via chooser ({candidate}) "
                              f"in {time.time() - command_started:.2f}s")
-                    return f"{name} → Download • choose an app to share"
+                    return f"{name} → TEMP • choose an app to share"
         else:
             for candidate in candidates:
                 if self._am_ok(intent(candidate)):
                     self.log(f"[dnd] shared {name} via chooser ({candidate}) "
                              f"in {time.time() - command_started:.2f}s")
-                    return f"{name} → Download • choose an app to share"
+                    return f"{name} → TEMP • choose an app to share"
         self.log(f"[dnd] share {name} failed on display {did}")
-        return f"{name} → Download (not shared)"
+        return f"{name} → TEMP (not shared)"
+
+    def _provider_name(self, path, name):
+        """FileProvider copy name (its extension defines the provider MIME).
+
+        Claude validates the ContentResolver type of the stream URI, not just
+        the intent MIME.  An unknown extension would look like
+        ``application/octet-stream`` even when we send ``text/plain``, so text
+        files without a known type get a ``.txt`` copy.
+        """
+        if _mime(path) == "application/octet-stream" and _looks_text(path):
+            return name + ".txt"
+        return name
 
     def _share_uri(self, remote, mime, name):
         """Return a content URI for the pushed file.
@@ -854,10 +884,14 @@ def _app_label(pkg):
 
 
 def _mime(path):
+    ext = os.path.splitext(path)[1].lower()
+    # Python maps .ts to the Qt translation type, but most users mean
+    # TypeScript; plain text is the safest common denominator.
+    if ext == ".ts":
+        return "text/plain"
     mime, _ = mimetypes.guess_type(path)
     if mime:
         return mime
-    ext = os.path.splitext(path)[1].lower()
     return {
         ".heic": "image/heic",
         ".heif": "image/heif",
@@ -870,12 +904,34 @@ def _mime(path):
     }.get(ext, "application/octet-stream")
 
 
-def _mime_candidates(mime):
+def _looks_text(path, limit=16384):
+    """True when a file looks like UTF-8 text.
+
+    Used to share files with unknown extensions (``.ipynb``, ``.mjs`` …) as
+    ``text/plain`` instead of an opaque ``application/octet-stream``, which
+    many apps refuse.
+    """
+    try:
+        with open(path, "rb") as fh:
+            chunk = fh.read(limit)
+    except Exception:
+        return False
+    if b"\x00" in chunk:
+        return False
+    try:
+        chunk.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _mime_candidates(mime, path=None):
     """Share types to try, from most precise to most generic.
 
     Some apps only declare a wildcard filter (ChatGPT declares ``image/*``)
     and reject an exact type such as ``image/jpeg``.  A generic retry avoids
-    falling back to the system chooser for those apps.
+    falling back to the system chooser for those apps.  Unknown text files get
+    a final ``text/plain`` attempt so document apps can still attach them.
     """
     out = [mime]
     kind = mime.split("/", 1)[0] if "/" in mime else ""
@@ -883,6 +939,9 @@ def _mime_candidates(mime):
         generic = kind + "/*"
         if generic != mime:
             out.append(generic)
+    if (mime == "application/octet-stream" and path
+            and _looks_text(path) and "text/plain" not in out):
+        out.append("text/plain")
     return out
 
 

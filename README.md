@@ -31,7 +31,7 @@ The source install below is only needed if you want to modify the code.
 - **Low latency** — Uses the real `scrcpy` binary with software decoding (`--hwdec=disabled`)
 - **PC audio** — Phone sound plays on your speakers (AAC → FLAC → raw fallback, cached per device)
 - **Movable** — Drag anywhere on the frame to reposition
-- **Drag & drop sharing** — Drop a photo, video, or document on the mirror: it is copied to `Download` and shared straight into the app that is open on the phone (WhatsApp, Instagram, ChatGPT, Telegram, …)
+- **Drag & drop sharing** — Drop a photo, video, or document on the mirror: it is copied to `TEMP` and shared straight into the app that is open on the phone (WhatsApp, Instagram, ChatGPT, Claude, Telegram, …)
 - **Keyboard focus** — Managed window (not override-redirect) so shortcuts like `Alt+H` (Home) work
 
 ## Quick Start
@@ -85,12 +85,14 @@ First run downloads scrcpy v5.0.1 (~20 MB) automatically.
 
 Drop a file from your desktop straight onto the mirror:
 
-- The file is copied to `/sdcard/Download` on the phone.
-- It is then shared **into the app currently open on the mirrored screen** using the normal Android share intent, with a temporary read grant. WhatsApp opens its contact picker with the image attached; ChatGPT attaches it to the composer; Instagram opens its share sheet.
+- The file is copied to `/sdcard/TEMP` on the phone.
+- It is then shared **into the app currently open on the mirrored screen** using the normal Android share intent, with a temporary read grant. WhatsApp opens its contact picker with the image attached; ChatGPT attaches it to the composer; Claude attaches PDFs, text and office documents; Instagram opens its share sheet.
 - No app picker appears when the foreground app accepts that kind of file. If it does not, Android's share chooser is the fallback.
-- Dropping a folder copies the whole folder to `Download`. Android has no "share a folder" intent, so folders are not auto-attached.
+- Dropping a folder copies the whole folder to `TEMP`. Android has no "share a folder" intent, so folders are not auto-attached.
 - Dropping an `.apk` installs it.
-- Temporary copies are **deleted automatically 15 minutes after the drop**, so repeated drops do not fill the phone. Pre-existing files with the same name are never deleted. Set `SCRCX_DND_KEEP_SECONDS` before launching to change the grace period.
+- `TEMP` is a staging folder: if a file or folder with the same name already exists there, the drop is stored as `name-YYYYmmdd-HHMMSS.ext` instead of overwriting it.
+- Everything the mirror puts in `TEMP` is **deleted automatically 15 minutes after the drop** — files and folders alike — so repeated drops do not fill the phone. Your own files in `TEMP` are never touched. Set `SCRCX_DND_KEEP_SECONDS` before launching to change the grace period.
+- Files with an unknown extension that contain text are attached as `text/plain` (the provider copy gets a `.txt` name so apps can read it).
 - Typical photo drop-to-app time is ~0.3 s; large videos take as long as the copy itself.
 
 > Sharing needs the phone to be unlocked (the mirror already is) and the bundled `adb` connection to be authorized.
