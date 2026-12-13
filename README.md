@@ -65,7 +65,7 @@ It bundles scrcpy 5.0.1, adb, a portable Python 3.12 with Tkinter/Pillow/python-
 | 🖼️ **PC picture → phone clipboard** | Copy an image on the PC, paste it inside any app on the mirror |
 | 📢 **Phone notifications on PC** | Every app's notifications as native desktop alerts — click **Open** to open that exact video, chat or mail inside the mirror; **Dismiss** clears both sides |
 | ⌨️ **Keyboard focus** | Managed window — shortcuts like `Alt+H` (Home) just work |
-| 🔒 **Fully offline** | USB/localhost only; no network or cloud |
+| 🔒 **Fully offline** | No internet or cloud; optional local Wi-Fi fallback reconnects the mirror and notifications if USB is unplugged |
 
 ---
 
@@ -83,7 +83,9 @@ cd android-mirroring
 ./bin/scrcpy-launcher
 ```
 
-**Requirements:** Linux with X11 (Wayland via XWayland), `adb` in PATH, Android phone connected via USB with USB debugging enabled, and accept the authorization prompt on the phone.
+**Requirements:** Linux with X11 (Wayland via XWayland), `adb` in PATH, Android phone connected via USB with USB debugging enabled, and accept the authorization prompt on the phone. After the first wired launch, the saved Wi-Fi fallback can reconnect without the cable.
+
+**Wireless fallback:** while the phone is on USB, the launcher quietly prepares a local Wi-Fi ADB connection and remembers the phone's address. If the cable is pulled, notifications switch to Wi-Fi and the mirror reopens there. This is local-network only — no internet or cloud. Opt out with `--no-auto-wifi`.
 
 **Options:**
 ```
@@ -91,6 +93,7 @@ cd android-mirroring
 ./bin/scrcpy-launcher pixel_3a 80% SERIAL123
 ./bin/scrcpy-launcher --app yt          # YouTube in its own window
 ./bin/scrcpy-launcher --no-link         # disable MirrorLink bridge for this run
+./bin/scrcpy-launcher --no-auto-wifi    # keep the session USB-only
 ```
 
 ---

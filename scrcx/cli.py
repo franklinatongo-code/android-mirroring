@@ -37,6 +37,11 @@ def resolve_serial(args):
         raise RuntimeError("no adb devices attached (plug phone, enable USB debugging)")
     if len(devices) == 1:
         return devices[0]["serial"]
+    # The auto Wi-Fi fallback can leave the same phone listed twice (USB +
+    # TCP).  Prefer the cable instead of failing with "multiple devices".
+    usb = [d for d in devices if ":" not in d["serial"]]
+    if len(usb) == 1:
+        return usb[0]["serial"]
     raise RuntimeError("multiple devices attached; pass --serial. attached=" + ",".join(d["serial"] for d in devices))
 
 
@@ -1043,7 +1048,12 @@ def cmd_pull(args):
 def cmd_link(args):
     from . import companion
 
-    serial = resolve_serial(args)
+    # Use the bridge's own transport when it is already running; after a USB
+    # unplug that is the Wi-Fi serial, not whichever adb device is listed
+    # first now.
+    serial = getattr(args, "serial", None) or companion.daemon_serial()
+    if not serial:
+        serial = resolve_serial(args)
     action = args.action
     if action == "start":
         rc = companion.start(serial, foreground=args.foreground)

@@ -13,6 +13,7 @@ Text clipboard stays handled by scrcpy; this module never touches it.
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import io
 import json
@@ -43,6 +44,10 @@ SOCKET_PATH = os.path.join(STATE_DIR, "link.sock")
 LOG_PATH = os.path.join(STATE_DIR, "link.log")
 ICON_DIR = os.path.join(STATE_DIR, "link-icons")
 SEEN_PATH = os.path.join(STATE_DIR, "link-seen.json")
+# Minimum time between automatic MainActivity launches for one phone.  A
+# launch is only a bootstrap for the non-exported service; once it fails we
+# must not keep throwing the app's UI in front of the user.
+LAUNCH_COOLDOWN = 600.0
 
 PKG = "com.franklin.mirrorlink"
 PORT = 27183
@@ -141,6 +146,132 @@ def _adb_quiet(serial, *args, timeout=30):
 
 def app_installed(serial):
     return PKG in _adb_quiet(serial, "shell", "pm", "path", PKG)
+
+
+def app_running(serial):
+    """True when the MirrorLink *bridge* service is alive on the phone.
+
+    The process alone is not enough: Android keeps the app process alive for
+    the notification listener even after LinkService (the socket server) has
+    died.  Treating that as "running" would refuse to bootstrap the bridge
+    forever.  The port can still be temporarily down while LinkService is
+    starting or reconnecting, so callers use this to tell "service exists"
+    apart from "not listening yet".
+    """
+    out = _adb_quiet(serial, "shell", "dumpsys", "activity", "services", PKG,
+                     timeout=20)
+    return "LinkService" in out and "ServiceRecord" in out
+
+
+WIFI_ENDPOINT_PATH = os.path.join(STATE_DIR, "wifi-endpoint")
+
+
+def load_wifi_endpoint():
+    """Last known phone Wi-Fi ADB address (host:port), or empty."""
+    try:
+        with open(WIFI_ENDPOINT_PATH, "r", encoding="utf-8") as fh:
+            value = fh.read().strip()
+    except OSError:
+        return ""
+    return value if re.match(r"^\d+\.\d+\.\d+\.\d+:\d+$", value) else ""
+
+
+def save_wifi_endpoint(endpoint):
+    if not endpoint:
+        return
+    _ensure_dirs()
+    tmp = f"{WIFI_ENDPOINT_PATH}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(endpoint + "\n")
+        os.replace(tmp, WIFI_ENDPOINT_PATH)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def discover_wifi_endpoint(serial):
+    """Read the phone's current Wi-Fi IPv4 address over adb."""
+    out = _adb_quiet(serial, "shell", "ip", "route", timeout=20)
+    for line in out.splitlines():
+        if "wlan0" not in line and "swlan0" not in line:
+            continue
+        m = re.search(r"\bsrc\s+(\d+\.\d+\.\d+\.\d+)", line)
+        if m:
+            return m.group(1) + ":5555"
+    out = _adb_quiet(serial, "shell", "ip", "-o", "-4", "addr", "show",
+                     timeout=20)
+    for line in out.splitlines():
+        m = re.search(r"\b(?:s?wlan0)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/", line)
+        if m:
+            return m.group(1) + ":5555"
+    return ""
+
+
+def _connected_serials():
+    out = _adb_quiet(None, "devices", timeout=10)
+    devices = []
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            devices.append(parts[0])
+    return devices
+
+
+def ensure_transport(serial, logfn=log):
+    """Return a live adb serial, failing over USB -> Wi-Fi when possible.
+
+    The bridge can be started on the USB serial and keep running after the
+    cable is removed: reconnect the saved Wi-Fi endpoint, then use it (or
+    any other authorized transport) for the next LinkClient connection.
+    """
+    if _adb_quiet(serial, "get-state", timeout=8).strip() == "device":
+        if ":" not in serial:
+            endpoint = discover_wifi_endpoint(serial)
+            if endpoint:
+                save_wifi_endpoint(endpoint)
+        return serial
+
+    endpoint = load_wifi_endpoint()
+    if endpoint:
+        _adb_quiet(None, "connect", endpoint, timeout=20)
+
+    devices = _connected_serials()
+    if not devices:
+        return serial
+    if endpoint and endpoint in devices:
+        chosen = endpoint
+    else:
+        tcp = [d for d in devices if ":" in d]
+        chosen = tcp[0] if tcp else devices[0]
+    if chosen != serial:
+        logfn(f"transport switched: {serial} -> {chosen}")
+    return chosen
+
+
+def _launch_state_path(serial):
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", serial or "default")
+    return os.path.join(STATE_DIR, f"link-launch-{safe}.json")
+
+
+def launch_cooldown_remaining(serial):
+    """Seconds left before an automatic launch is allowed again."""
+    state = read_json(_launch_state_path(serial), {}) or {}
+    try:
+        last = float(state.get("last_attempt") or 0.0)
+    except (TypeError, ValueError):
+        last = 0.0
+    return max(0.0, LAUNCH_COOLDOWN - (time.time() - last))
+
+
+def _record_launch(serial, listening):
+    write_json_atomic(_launch_state_path(serial), {
+        "serial": serial,
+        "last_attempt": time.time(),
+        "last_result": "listening" if listening else "not_listening",
+    })
 
 
 def port_open(timeout=0.8):
@@ -369,34 +500,88 @@ def ensure_forward(serial):
         _adb(serial, "forward", f"tcp:{PORT}", f"tcp:{PORT}", timeout=10)
 
 
-def ensure_app(serial, logfn=log):
-    """Make sure the companion service is listening.
+class _LaunchLock:
+    """Cross-process lock so two bridges cannot launch the app at once."""
 
-    Starts MainActivity with the autostart extra when needed (the service
-    itself is not exported, so shell cannot start it directly).
-    """
-    if not app_installed(serial):
-        logfn("MirrorLink APK is not installed on the phone")
-        return False
-    for _ in range(3):
-        if app_listening(serial):
-            return True
-        time.sleep(0.3)
+    def __init__(self, serial):
+        self.path = _launch_state_path(serial) + ".lock"
+        self.fh = None
+
+    def __enter__(self):
+        self.fh = open(self.path, "a+")
+        fcntl.flock(self.fh, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            fcntl.flock(self.fh, fcntl.LOCK_UN)
+        finally:
+            self.fh.close()
+            self.fh = None
+
+
+def _launch_app(serial, logfn):
+    """Launch MainActivity once to bootstrap the non-exported service."""
     logfn("MirrorLink service is not listening; launching app")
     top_before = _top_activity(serial)
+    _record_launch(serial, False)
     _adb_quiet(serial, "shell", "am", "start", "-n",
                f"{PKG}/.MainActivity", "--ez", "autostart", "true")
     for _ in range(20):
         time.sleep(0.5)
         if app_listening(serial):
+            _record_launch(serial, True)
             logfn("MirrorLink service is up")
             # We had to open the app just to start its service.  Leave the
             # phone where it was instead of parking it on the app's UI.
             if top_before and PKG not in top_before:
                 _adb_quiet(serial, "shell", "input", "keyevent", "KEYCODE_BACK")
             return True
-    logfn("MirrorLink did not open its port; is notification access granted?")
+    logfn("MirrorLink did not open its port; not retrying automatically. "
+          "Check notification access on the phone.")
     return False
+
+
+def ensure_app(serial, logfn=log, force=False):
+    """Make sure the companion service is listening.
+
+    Starts MainActivity with the autostart extra only when the app is not
+    already running (the service itself is not exported, so shell cannot
+    start it directly).  An alive process means the bridge can reconnect on
+    its own; relaunching the activity would just show its UI on the phone.
+    Failed launches back off for LAUNCH_COOLDOWN so a dead adb link cannot
+    turn into a launch loop.  A file lock keeps concurrent callers from
+    racing past that check and launching twice.
+    """
+    if not app_installed(serial):
+        logfn("MirrorLink APK is not installed on the phone")
+        return False
+
+    if force:
+        return _launch_app(serial, logfn)
+
+    with _LaunchLock(serial):
+        # Re-check inside the lock: another caller may have launched while
+        # this one was waiting for it.
+        for _ in range(3):
+            if app_listening(serial):
+                return True
+            time.sleep(0.3)
+
+        if app_running(serial):
+            logfn("MirrorLink is already running on the phone; not relaunching")
+            return False
+
+        remaining = launch_cooldown_remaining(serial)
+        if remaining > 0:
+            logfn("MirrorLink launch skipped (%.0fs cooldown left)" % remaining)
+            return False
+
+        if _adb_quiet(serial, "get-state", timeout=10).strip() != "device":
+            logfn("MirrorLink not launched: phone is not connected")
+            return False
+
+        return _launch_app(serial, logfn)
 
 
 def mime_for_name(name):
@@ -1158,6 +1343,16 @@ class BridgeDaemon:
         try:
             while not self.stop_event.is_set():
                 try:
+                    live_serial = ensure_transport(self.serial, self.log)
+                    if live_serial != self.serial:
+                        self.serial = live_serial
+                        self._display_cache.clear()
+                        pid_payload = read_json(PID_PATH, {}) or {}
+                        pid_payload.update({"pid": os.getpid(),
+                                            "serial": self.serial})
+                        pid_payload.setdefault("started", time.time())
+                        write_json_atomic(PID_PATH, pid_payload)
+                        self._write_status(serial=self.serial, display_id=None)
                     ensure_forward(self.serial)
                     if not app_listening(self.serial):
                         now = time.time()
@@ -1507,6 +1702,14 @@ def daemon_pid():
     return pid
 
 
+def daemon_serial():
+    """Serial the running bridge is using, even if USB is now gone."""
+    if not daemon_pid():
+        return ""
+    info = read_json(PID_PATH, {}) or {}
+    return info.get("serial") or ""
+
+
 def start(serial, foreground=False):
     _ensure_dirs()
     token = load_token()
@@ -1697,8 +1900,9 @@ def _write_test_image():
 def reset_pairing(serial):
     stop(serial)
     _adb_quiet(serial, "shell", "pm", "clear", PKG, timeout=20)
-    _adb_quiet(serial, "shell", "am", "start", "-n", f"{PKG}/.MainActivity",
-               "--ez", "autostart", "true", timeout=20)
+    # Explicit reset: start once even if a previous failed launch is cooling
+    # down, because pm clear just killed the app.
+    ensure_app(serial, force=True)
     print("Pairing cleared. Start the bridge again; it will pair on first hello.")
     return 0
 

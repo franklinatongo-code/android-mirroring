@@ -194,20 +194,95 @@ get_devices() {
     "${ADB_BIN}" devices 2>/dev/null | awk '/device$/{print $1}'
 }
 
-# Auto-connect to WiFi device if only USB was authorized before
-auto_connect_wifi() {
-    local usb_serial="$1"
-    local ip
-    ip=$("${ADB_BIN}" -s "${usb_serial}" shell ip route 2>/dev/null | awk '/wlan0/ && /src/ {for(i=1;i<=NF;i++) if($i=="src") print $(i+1); exit}')
-    if [[ -n "${ip}" ]]; then
-        log_info "Found phone WiFi IP: ${ip}"
-        "${ADB_BIN}" connect "${ip}:5555" >/dev/null 2>&1 && log_info "Connected to ${ip}:5555"
+WIFI_STATE="${HOME}/.local/state/scrcx/wifi-endpoint"
+
+wifi_ip_for() {
+    local serial="$1" ip
+    ip=$("${ADB_BIN}" -s "${serial}" shell ip route 2>/dev/null \
+        | awk '/wlan0/ && /src/ {for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')
+    if [[ -z "${ip}" ]]; then
+        ip=$("${ADB_BIN}" -s "${serial}" shell ip -o -4 addr show 2>/dev/null \
+            | awk '$2=="wlan0" || $2=="swlan0" {split($4,a,"/"); print a[1]; exit}')
     fi
+    printf '%s' "${ip}"
+}
+
+wifi_endpoint_connected() {
+    local endpoint="$1"
+    "${ADB_BIN}" devices 2>/dev/null \
+        | awk 'NR>1 && $2=="device" {print $1}' \
+        | grep -Fqx -- "${endpoint}"
+}
+
+save_wifi_endpoint() {
+    mkdir -p "$(dirname "${WIFI_STATE}")"
+    printf '%s\n' "$1" > "${WIFI_STATE}"
+}
+
+# Enable the wireless ADB path while the phone is still on USB.  The first
+# run per phone boot needs `adb tcpip 5555`; after that we only reconnect.
+# This is what lets the mirror and the notification bridge survive unplugging.
+ensure_wireless_fallback() {
+    local usb_serial="$1" ip endpoint attempt
+    [[ -z "${usb_serial}" || "${usb_serial}" == *:* ]] && return 1
+
+    ip=$(wifi_ip_for "${usb_serial}")
+    if [[ -z "${ip}" ]]; then
+        log_warn "No phone Wi-Fi IP found; wireless fallback not enabled"
+        return 1
+    fi
+    endpoint="${ip}:5555"
+
+    for attempt in 1 2 3; do
+        wifi_endpoint_connected "${endpoint}" && break
+        "${ADB_BIN}" connect "${endpoint}" >/dev/null 2>&1 || true
+        sleep 0.5
+    done
+    if wifi_endpoint_connected "${endpoint}"; then
+        save_wifi_endpoint "${endpoint}"
+        log_info "Wireless fallback ready: ${endpoint}"
+        return 0
+    fi
+
+    log_info "Enabling wireless ADB fallback (one-time per phone boot)..."
+    "${ADB_BIN}" -s "${usb_serial}" tcpip 5555 >/dev/null 2>&1 || true
+    for _ in {1..20}; do
+        "${ADB_BIN}" -s "${usb_serial}" get-state 2>/dev/null \
+            | grep -q '^device$' && break
+        sleep 0.5
+    done
+    for attempt in 1 2 3 4 5; do
+        wifi_endpoint_connected "${endpoint}" && break
+        "${ADB_BIN}" connect "${endpoint}" >/dev/null 2>&1 || true
+        sleep 0.5
+    done
+    if wifi_endpoint_connected "${endpoint}"; then
+        save_wifi_endpoint "${endpoint}"
+        log_info "Wireless fallback ready: ${endpoint}"
+        return 0
+    fi
+    log_warn "Wireless fallback unavailable; continuing USB-only"
+    return 1
+}
+
+auto_connect_wifi() {
+    ensure_wireless_fallback "$1" || true
 }
 
 pick_device() {
     local devices=()
+    local usb_devices=()
     mapfile -t devices < <(get_devices)
+    if [[ ${#devices[@]} -gt 0 ]]; then
+        mapfile -t usb_devices < <(printf '%s\n' "${devices[@]}" | grep -v ':')
+    fi
+
+    # Prefer the cable when the wireless fallback is also connected, so a
+    # second launch never asks the user to choose between the same phone.
+    if [[ ${#usb_devices[@]} -eq 1 ]]; then
+        echo "${usb_devices[0]}"
+        return 0
+    fi
 
     if [[ ${#devices[@]} -eq 0 ]]; then
         log_err "No authorized devices. Enable USB debugging, accept prompt, or run 'adb tcpip 5555' then 'adb connect IP:5555'"
@@ -341,7 +416,7 @@ main() {
     local app=""
     local stay_awake=false
     local list_apps=false
-    local auto_wifi=false
+    local auto_wifi=true
     local link="auto"
     local install_companion=false
 
@@ -354,6 +429,7 @@ main() {
             --app) app="${2:-}"; shift 2 ;;
             --stay-awake|--screen-off) stay_awake=true; shift ;;
             --auto-wifi) auto_wifi=true; shift ;;
+            --no-auto-wifi) auto_wifi=false; shift ;;
             --link) link=true; shift ;;
             --no-link) link=false; shift ;;
             --install-companion) install_companion=true; shift ;;
@@ -391,9 +467,22 @@ main() {
     fi
 
     if [[ "${auto_wifi}" == "true" && "${serial}" != *:* ]]; then
-        auto_connect_wifi "${serial}"
-        # Re-detect after WiFi connect
-        serial=$(pick_device) || exit 1
+        # Keep the USB serial for the active session; the Wi-Fi endpoint is
+        # the fallback if the cable is removed.  Re-picking here would see
+        # two devices and prompt, which is exactly what we are avoiding.
+        ensure_wireless_fallback "${serial}" || true
+        if ! "${ADB_BIN}" -s "${serial}" get-state 2>/dev/null \
+                | grep -q '^device$'; then
+            local fallback=""
+            fallback=$(cat "${WIFI_STATE}" 2>/dev/null || true)
+            if [[ -n "${fallback}" ]] && wifi_endpoint_connected "${fallback}"; then
+                log_warn "USB transport did not return; using Wi-Fi ${fallback}"
+                serial="${fallback}"
+            else
+                log_err "USB disconnected and no Wi-Fi fallback is available."
+                exit 1
+            fi
+        fi
     fi
 
     local app_package=""
@@ -443,9 +532,41 @@ main() {
         fi
     fi
 
-    log_info "Starting ${app_package:+app }mirror for ${serial} (frame=${frame}, flex=${final_flex})..."
     export PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}"
-    exec "${PYTHON_BIN}" -m scrcx.phone "${serial}" "${SCRCpy_REAL}" "${args[@]}" "$@"
+    local mirror_serial="${serial}"
+    local rc=0
+    while true; do
+        log_info "Starting ${app_package:+app }mirror for ${mirror_serial} (frame=${frame}, flex=${final_flex})..."
+        rc=0
+        "${PYTHON_BIN}" -m scrcx.phone "${mirror_serial}" "${SCRCpy_REAL}" \
+            "${args[@]}" "$@" || rc=$?
+
+        # Already on Wi-Fi: nothing to fail over to.  Still on USB: the user
+        # closed the window normally, so exit instead of reopening it.
+        [[ "${mirror_serial}" == *:* ]] && return "${rc}"
+        if "${ADB_BIN}" -s "${mirror_serial}" get-state 2>/dev/null \
+                | grep -q '^device$'; then
+            return "${rc}"
+        fi
+
+        local fallback=""
+        fallback=$(cat "${WIFI_STATE}" 2>/dev/null || true)
+        if [[ -z "${fallback}" ]]; then
+            log_err "USB disconnected and no Wi-Fi fallback is saved."
+            return 1
+        fi
+        "${ADB_BIN}" connect "${fallback}" >/dev/null 2>&1 || true
+        for _ in {1..10}; do
+            wifi_endpoint_connected "${fallback}" && break
+            sleep 0.5
+        done
+        if ! wifi_endpoint_connected "${fallback}"; then
+            log_err "USB disconnected and Wi-Fi fallback ${fallback} is unreachable."
+            return 1
+        fi
+        log_info "USB disconnected; reconnecting mirror over Wi-Fi (${fallback})..."
+        mirror_serial="${fallback}"
+    done
 }
 
 # Show help if no args and not in pipe
@@ -462,7 +583,8 @@ Options:
   --serial SERIAL     Specific device serial (auto-detects if omitted)
   --app PKG           Launch specific app in flex mode (aliases: yt, ig, tw, wa, tg, dc, sp, nm, gm, maps, chrome)
   --stay-awake        Turn screen off when window closes (--power-off-on-close)
-  --auto-wifi         Auto-connect to phone WiFi after USB auth
+  --auto-wifi         Auto-connect phone Wi-Fi (default)
+  --no-auto-wifi      Keep USB-only; do not enable the Wi-Fi fallback
   --link              Start MirrorLink bridge (default: auto; installs the bundled app on first run)
   --no-link           Do not start the MirrorLink bridge
   --install-companion Install/repair the bundled MirrorLink app and exit
@@ -478,11 +600,11 @@ Examples:
   ./bin/scrcpy-launcher --list-apps        # Show installable apps
 
 Portable: Copy the entire folder to share. Uses scrcpy from release folder.
-WiFi Setup (one-time):
-  1. USB connect, enable debugging
-  2. adb tcpip 5555
-  3. adb connect PHONE_IP:5555
-  4. ./bin/scrcpy-launcher --auto-wifi     # Auto-reconnects next time
+Wireless fallback:
+  While USB is connected, the launcher enables wireless ADB and remembers
+  the phone's Wi-Fi address. Unplugging reconnects the mirror and the
+  notification bridge over Wi-Fi automatically. Use --no-auto-wifi to
+  keep the session USB-only.
 EOF
     exit 0
 fi

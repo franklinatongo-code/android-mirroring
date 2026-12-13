@@ -289,7 +289,18 @@ selftest: ./bin/scrcx selftest        offline checks (no phone needed)
 api:     ./bin/scrcx api --post '{"op":"tap",...}'   raw JSON API — for scripts/AI
 ```
 
-**Pair over Wi-Fi (GUI or manual):**
+**Automatic wireless fallback (default):**
+```
+Open the mirror while the phone is on USB. The launcher finds the phone's
+Wi-Fi IP, enables `adb tcpip 5555` once for that phone boot if needed, and
+connects the wireless transport. The USB serial stays in use while plugged
+in; if the cable is removed, the notification bridge switches to Wi-Fi and
+the mirror reopens over Wi-Fi. Disable with `--no-auto-wifi`.
+```
+Wireless ADB is reachable on the local network, but still requires this
+PC's authorized ADB key. Use `--no-auto-wifi` on shared networks.
+
+**Pair over Wi-Fi manually (troubleshooting):**
 ```
 Phone: Settings → Developer options → turn ON "Wireless debugging"
        enter "Pair device with code" → note IP:port + 6-digit code
