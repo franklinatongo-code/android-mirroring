@@ -111,10 +111,11 @@ Power practicals:
 
 ### Pictures and notifications (MirrorLink)
 
-Install the companion app once, then the launcher starts the bridge by itself:
+The launcher installs and grants the bundled companion app automatically on the
+first run. Manual steps are only needed if you want to pre-install it:
 
 ```
-scripts/install-companion.sh             install/grant the app over adb (one time)
+scripts/install-companion.sh             install/grant the app over adb (optional)
 ./bin/scrcx link status                  connected? which mirror display?
 ./bin/scrcx link test                    test picture + test notification
 ./bin/scrcx link clipboard-image p.png   send one picture to the phone clipboard
@@ -122,8 +123,12 @@ scripts/install-companion.sh             install/grant the app over adb (one tim
 ```
 
 - Copy any picture on the PC → paste it on the phone (text clipboard is still scrcpy's).
-- Phone notifications appear on the PC with **Open chat** and **Dismiss**.
-  Open chat opens that conversation on the mirror and says *“Now in chat with …”*.
+- Notifications from **every app** appear on the PC with **Open** (or
+  **Open chat** for chat apps) and **Dismiss**. Open brings the app up on the
+  mirror display at that notification's exact item — the YouTube video, the
+  conversation, the mail — and confirms with a toast. Dismiss clears it on the
+  phone too. No per-app setup; the bridge pre-opens the notifying app so
+  Android allows the intent.
 - Details: `docs/COMPANION-LINK.md`.
 
 ---

@@ -34,7 +34,7 @@
   <img src="docs/demo-preview.gif" alt="Android Mirror demo" width="720"/>
 </p>
 
-**[Full demo screencast](docs/demo.mp4)** (110 s): mirror launch, drag & drop sharing into apps, PC picture → phone clipboard, and MirrorLink notifications with **Open chat** / **Dismiss**.
+**[Full demo screencast](docs/demo.mp4)** (110 s): mirror launch, drag & drop sharing into apps, PC picture → phone clipboard, and **clicking a phone notification to open that exact item inside the mirror**.
 
 ---
 
@@ -44,8 +44,8 @@ Grab the self-contained **Full Offline Edition**. Nothing is downloaded or insta
 
 | Format | Size | Checksum |
 |--------|------|----------|
-| `full-sendable-offline-launch.zip` | ~102 MB | `61d91b14…` |
-| `full-sendable-offline-launch.tar.gz` | ~79 MB | `02fce207…` |
+| `full-sendable-offline-launch.zip` | ~103 MB | `587ff5fd…` |
+| `full-sendable-offline-launch.tar.gz` | ~80 MB | `31630575…` |
 
 Get it from the **[Releases page](https://github.com/franklinatongo-code/android-mirroring/releases/latest)**.
 
@@ -63,7 +63,7 @@ It bundles scrcpy 5.0.1, adb, a portable Python 3.12 with Tkinter/Pillow/python-
 | 🔊 **PC audio** | AAC → FLAC → raw fallback, cached per device |
 | 🖱️ **Drag & drop sharing** | Drop a photo/video/document onto the mirror → shared into the app open on the phone |
 | 🖼️ **PC picture → phone clipboard** | Copy an image on the PC, paste it inside any app on the mirror |
-| 📢 **Phone notifications on PC** | Native desktop notifications with **Open chat** and **Dismiss** |
+| 📢 **Phone notifications on PC** | Every app's notifications as native desktop alerts — click **Open** to open that exact video, chat or mail inside the mirror; **Dismiss** clears both sides |
 | ⌨️ **Keyboard focus** | Managed window — shortcuts like `Alt+H` (Home) just work |
 | 🔒 **Fully offline** | USB/localhost only; no network or cloud |
 
@@ -103,14 +103,28 @@ A small companion app (**MirrorLink**, bundled at `companion/mirrorlink.apk`) ad
 Copy any image on the PC (`Ctrl+C` in a browser, screenshot tool, …). On the mirrored phone, long-press a text field and **Paste** — the image is there. Text clipboard is still handled by scrcpy and is untouched.
 
 ### 📢 Phone notifications → desktop
-Every phone notification appears on the PC with two buttons:
+Every notification from every app appears on the PC. Clicking **Open** opens
+the app on the mirror display **at that notification's item** — the YouTube
+video, the chat, the email, the order — not just the app's home screen. Chat
+apps show **Open chat**; everything else shows **Open**.
 
 | Action | What happens |
 |--------|--------------|
-| **Open chat** | Opens that conversation on the mirror display → toast reads **"Now in chat with …"** |
-| **Dismiss** | Also clears the notification on the phone |
+| **Open / Open chat** | The notifying app is brought up on the mirror, then its own notification intent is delivered, so Android opens the exact item. Chat apps confirm with **"Now in chat with …"**; other apps with **"Opened <app> in the mirror"**. |
+| **Dismiss** | Clears the notification on the phone and on the PC. |
 
-Install once (phone connected, USB debugging on):
+**No per-app setup.** Android normally blocks an app in the background from
+starting an activity from its notification. MirrorLink pre-opens the notifying
+app on the mirror display, waits until it is visible, then sends the
+notification's own `PendingIntent` with `setLaunchDisplayId`. That is the same
+trick that makes iPhone Mirroring feel native, and it works for any app with a
+normal notification intent. If the mirror is off, the app opens on the phone
+and the toast tells you so.
+
+**Nothing to install by hand:** the launcher installs the bundled app automatically
+the first time it finds a phone without it, grants notification access, and
+starts the bridge. The APK lives at `companion/mirrorlink.apk`. If you prefer to
+install it ahead of time:
 
 ```bash
 scripts/install-companion.sh

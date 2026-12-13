@@ -6,10 +6,11 @@ phone and the desktop:
 - **PC clipboard pictures → phone clipboard.** Copy an image anywhere on the
   PC (browser, screenshot tool, image viewer) and paste it inside any Android
   app on the mirrored screen.
-- **Phone notifications → native desktop notifications.** Each notification
-  has **Open chat** and **Dismiss** buttons. Open chat brings the conversation
-  up on the mirror display and confirms with *“Now in chat with …”*. Dismiss
-  also clears the notification on the phone.
+- **Phone notifications → native desktop notifications.** Every app's
+  notifications appear on the PC with **Open** (or **Open chat** for chat
+  apps) and **Dismiss**. Open launches the app on the mirror display at that
+  notification's exact item — the video, the conversation, the mail — and
+  confirms with a toast. Dismiss also clears the notification on the phone.
 
 Text clipboard is deliberately **not** touched — scrcpy keeps handling it
 exactly as before.
@@ -20,7 +21,15 @@ ships it at `companion/mirrorlink.apk`.
 
 ---
 
-## 1. Install the app (one time)
+## 1. Install the app (automatic)
+
+You normally do not need to do anything. On the first launch,
+`bin/scrcpy-launcher` notices that the phone does not have the app, installs
+`companion/mirrorlink.apk` over the bundled adb, grants the permissions, and
+starts it. This happens once per phone.
+
+To install it ahead of time (or on a phone that is not the one you mirror), run
+the same steps manually:
 
 ```bash
 scripts/install-companion.sh
@@ -44,8 +53,8 @@ Then open **MirrorLink** on the phone and follow the permission cards on its
 dashboard. The two that matter are **Notification access** and **Post
 notifications**; **Accessibility** is optional (only for auto-paste).
 
-> The APK is already installed on this phone (v1.0). Re-running the installer
-> is safe and only refreshes it.
+> The bundled APK is version 1.0. Re-running the installer is safe and only
+> refreshes it.
 
 ### Manual fallback (if the script cannot grant access)
 
@@ -117,17 +126,26 @@ Details:
 
 ### Notifications
 
-Android notifications appear as ordinary desktop notifications:
+Android notifications from **all apps** appear as ordinary desktop
+notifications, with no allowlist and no per-app setup:
 
-- **Open chat** opens the conversation on the mirror display. If the
-  notification carries a `PendingIntent` (the normal case), Android launches
-  it directly onto the scrcpy virtual display. If it was already cleared, the
-  bridge falls back to the app's launcher on that display. The notification is
-  replaced by **“Now in chat with <name>”**.
+- **Open** (chat apps say **Open chat**) launches the app on the mirror
+  display **at that notification's item**. A YouTube notification opens the
+  video, a chat opens the conversation, a mail notification opens the message.
+  If the notification carries a `PendingIntent` (the normal case), the bridge
+  pre-opens the notifying app on the mirror, waits until it is the top app
+  there, then sends the notification's own intent with
+  `setLaunchDisplayId`. Android only allows that launch when the creator app is
+  visible — the pre-open is what makes every app work without special
+  permissions. The PC notification is then replaced with a toast:
+  **“Now in chat with <name>”** for chat apps, or
+  **“Opened <app> in the mirror”** for everything else.
 - **Dismiss** sends the dismiss command back to Android, so the notification
   disappears from the phone too.
-- If the mirror is not running, **Open chat** still opens the app on the phone
-  and says so in the confirmation.
+- If the mirror is not running, **Open** still opens the app on the phone and
+  says so in the confirmation.
+- If the notification was already cleared and has no `PendingIntent`, the
+  bridge falls back to the app's launcher activity on the mirror display.
 - Reconnects do not replay old notifications: what was shown is remembered in
   `~/.local/state/scrcx/link-seen.json` (24 h, max 500 entries).
 - At most five notifications are kept on screen; older ones are closed as new
@@ -174,10 +192,13 @@ PC clipboard ── wl-paste / xclip ─┐
   `notification`, `notification_removed`, and acks).
 - The app accepts one client, so the long-running daemon owns the connection
   and the CLI talks to the daemon through a local Unix socket.
-- For Open chat the bridge reads the scrcpy display id from `dumpsys display`
+- For **Open**, the bridge reads the scrcpy display id from `dumpsys display`
   (fallback: `dumpsys activity activities`) each time, so it survives mirror
-  restarts. The app launches its `PendingIntent` with
-  `ActivityOptions.setLaunchDisplayId`.
+  restarts. It launches the notifying app there with `am start --display`,
+  waits until `dumpsys` reports it as the top app on that display, then asks
+  the phone app to send the notification's `PendingIntent` with
+  `ActivityOptions.setLaunchDisplayId`. That two-step launch is what gets past
+  Android's background-activity rule and lands on the exact item.
 - `xdotool` is used, when present, to raise the mirror window after opening a
   chat. It is optional.
 
@@ -222,15 +243,20 @@ paused, and that the notification is not in an excluded app. Ongoing
 media/sync notifications are filtered on purpose. Also check the desktop's Do
 Not Disturb mode.
 
-**Notifications appear but without Open chat / Dismiss**  
+**Notifications appear but without Open / Open chat / Dismiss**
+
 The desktop notification daemon does not render actions. KDE Plasma does;
 some minimal panels do not. `gdbus call … GetCapabilities` should include
 `actions`.
 
-**Open chat opens the app on the phone instead of the mirror**  
-The mirror was not running when you clicked, or the display id could not be
-resolved. Start the mirror first; the bridge retries the lookup on every
-click. The toast tells you which happened.
+**Open opens the app on the phone instead of the mirror**
+
+The mirror was not running when you clicked, the display id could not be
+resolved, or the app has no launchable activity for the bridge to pre-open
+(some launchers and system tools). Start the mirror first; the bridge retries
+the display lookup on every click. Check `~/.local/state/scrcx/link.log` for
+`pre-opened <package> on display <id>` followed by
+`open <package>: pending-intent-display`. The toast tells you which path ran.
 
 **“Could not open it”**  
 The notification was cleared and the app has no launcher activity for that
@@ -246,8 +272,10 @@ package (rare). Open the app manually on the mirror.
 
 **After a USB reconnect**  
 The daemon retries and re-pairs automatically. Seen notifications are not
-replayed. If the app was killed by the system, the bridge launches its main
-activity (with `autostart`) when the port is closed.
+replayed. If the app was killed by the system, the bridge checks the phone's
+socket table (`/proc/net/tcp`) and relaunches its main activity with
+`autostart` when nothing is listening — adb's forward alone is not treated as
+proof of life.
 
 **Log**  
 `~/.local/state/scrcx/link.log` is appended by the daemon. Run

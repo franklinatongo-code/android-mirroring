@@ -14,6 +14,8 @@ log_info() { echo -e "\033[0;32m[info]\033[0m $*"; }
 log_err() { echo -e "\033[0;31m[err]\033[0m $*"; }
 
 chmod +x "${LAUNCHER}"
+chmod +x "${REPO_DIR}/scripts/install-companion.sh" \
+         "${REPO_DIR}/scripts/run-companion.sh" 2>/dev/null || true
 
 mkdir -p "${DESKTOP_DIR}"
 
@@ -48,4 +50,5 @@ update-desktop-database "${DESKTOP_DIR}" 2>/dev/null || true
 
 log_info "Done! Click 'Android Mirror' in your app menu or desktop."
 log_info "First run will download scrcpy (~20 MB)."
+log_info "The MirrorLink companion app installs itself on the phone on first launch."
 log_info "Requirements: adb in PATH, phone connected via USB with USB debugging enabled."

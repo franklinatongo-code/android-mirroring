@@ -151,6 +151,52 @@ def port_open(timeout=0.8):
         return False
 
 
+def app_listening(serial, timeout=10):
+    """True when the *phone* app is listening on its port.
+
+    ``port_open`` only proves that adb's forward accepted the PC connection;
+    adb accepts even when nothing listens on the device, then closes the
+    stream.  Check the device-side socket table to know whether the service
+    is actually alive.
+    """
+    out = _adb_quiet(serial, "shell", "cat", "/proc/net/tcp", "/proc/net/tcp6",
+                     timeout=timeout)
+    needle = ":%04X" % PORT
+    for line in out.splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and fields[1].endswith(needle) and fields[3] == "0A":
+            return True
+    return False
+
+
+def _top_activity(serial):
+    out = _adb_quiet(serial, "shell", "dumpsys", "activity", "activities",
+                     timeout=20)
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith(("topResumedActivity=", "mResumedActivity:")):
+            m = re.search(r"u0 ([^ }]+)", line)
+            if m:
+                return m.group(1)
+    return ""
+
+
+def app_on_display(serial, pkg, display_id):
+    """True when *pkg* is the top resumed app on *display_id*."""
+    if not pkg or display_id is None:
+        return False
+    out = _adb_quiet(serial, "shell", "dumpsys", "activity", "activities",
+                     timeout=30)
+    m = re.search(
+        r"Display #%d \(activities from top to bottom\):(.*?)"
+        r"(?=\n  Display #|\Z)" % display_id, out, re.S)
+    if not m:
+        return False
+    tm = re.search(r"topResumedActivity=ActivityRecord\{[^ ]+ u0 ([^/ }]+)/",
+                   m.group(1))
+    return bool(tm and tm.group(1) == pkg)
+
+
 def ensure_forward(serial):
     out = _adb_quiet(serial, "forward", "--list")
     if f"tcp:{PORT} tcp:{PORT}" not in out:
@@ -166,15 +212,22 @@ def ensure_app(serial, logfn=log):
     if not app_installed(serial):
         logfn("MirrorLink APK is not installed on the phone")
         return False
-    if port_open():
-        return True
+    for _ in range(3):
+        if app_listening(serial):
+            return True
+        time.sleep(0.3)
     logfn("MirrorLink service is not listening; launching app")
+    top_before = _top_activity(serial)
     _adb_quiet(serial, "shell", "am", "start", "-n",
                f"{PKG}/.MainActivity", "--ez", "autostart", "true")
-    for _ in range(10):
+    for _ in range(20):
         time.sleep(0.5)
-        if port_open(0.4):
+        if app_listening(serial):
             logfn("MirrorLink service is up")
+            # We had to open the app just to start its service.  Leave the
+            # phone where it was instead of parking it on the app's UI.
+            if top_before and PKG not in top_before:
+                _adb_quiet(serial, "shell", "input", "keyevent", "KEYCODE_BACK")
             return True
     logfn("MirrorLink did not open its port; is notification access granted?")
     return False
@@ -629,9 +682,20 @@ class NotificationPresenter:
             body = f"Opened {app} in the mirror"
         else:
             body = "Could not open it - is the mirror running?"
+        replace_id = item.nid
+        if ok:
+            # The app is in the mirror now; retire the desktop notification
+            # instead of leaving a stale popup behind.
+            try:
+                if item.proc and item.proc.poll() is None:
+                    item.proc.kill()
+            except Exception:
+                pass
+            self._close_nid(item.nid)
+            replace_id = None
         self._toast(
             "MirrorLink", body,
-            replace_id=item.nid, expire=6000, icon=item.icon,
+            replace_id=replace_id, expire=6000, icon=item.icon,
             app_name=app)
 
     def _toast(self, title, body, replace_id=None, expire=4000,
@@ -726,11 +790,14 @@ class NotificationPresenter:
                 pass
             self._close_nid(evicted.nid)
 
+        is_chat = bool(event.get("conversation")) or category in (
+            "msg", "email", "social", "call")
+        open_label = "Open chat" if is_chat else "Open"
         args = ["notify-send", "--app-name", app,
                 "--urgency", "low" if ongoing else "normal",
                 "--expire-time", "15000",
                 "--print-id", "--wait",
-                "--action=open=Open chat",
+                f"--action=open={open_label}",
                 "--action=dismiss=Dismiss"]
         if replace_id:
             args += ["--replace-id", str(replace_id)]
@@ -908,9 +975,9 @@ class BridgeDaemon:
             while not self.stop_event.is_set():
                 try:
                     ensure_forward(self.serial)
-                    if not port_open():
+                    if not app_listening(self.serial):
                         now = time.time()
-                        if now - self._last_app_probe > 60:
+                        if now - self._last_app_probe > 30:
                             self._last_app_probe = now
                             ensure_app(self.serial, self.log)
                     client = LinkClient(
@@ -989,16 +1056,34 @@ class BridgeDaemon:
         event = event or self.presenter.find(key) or {}
         did = resolve_display_id(self.serial, self._display_cache, self.log)
         self._write_status(display_id=did)
+        pkg = event.get("pkg") or ""
+        # Android only lets an app's notification PendingIntent start an
+        # activity when that app is considered visible; otherwise the launch
+        # is aborted as a background activity start. Open the app in the
+        # mirror first, then send the notification's intent, so it lands on
+        # the exact item (video, chat, mail...) on the mirror display. This
+        # is the same user-visible model as iPhone Mirroring.
+        if did and pkg and not app_on_display(self.serial, pkg, did):
+            if bring_app_to_display(self.serial, pkg, did, self.log):
+                deadline = time.time() + 4.0
+                while time.time() < deadline:
+                    time.sleep(0.3)
+                    if app_on_display(self.serial, pkg, did):
+                        break
+                self.log(f"pre-opened {pkg} on display {did}")
         try:
             ack = self.client.open_notification(key, did)
         except Exception as exc:
             log(f"open_notification failed: {exc}")
             ack = {"ok": False, "error": str(exc)}
         detail = ack.get("detail") or ""
+        log(f"open {event.get('pkg') or key}: "
+            f"{detail or ack.get('error') or 'unknown'}")
+        is_chat = bool(event.get("conversation")) or (
+            event.get("category") or "").lower() in ("msg", "email", "social", "call")
         if ack.get("ok") and detail == "pending-intent-display":
             raise_mirror(self.log)
-            return True, "chat"
-        pkg = event.get("pkg") or ""
+            return True, "chat" if is_chat else "app"
         if ack.get("ok"):
             # PendingIntent opened, but likely on the phone display.
             if did and pkg:
@@ -1245,10 +1330,11 @@ def start(serial, foreground=False):
         print(f"MirrorLink bridge already running (pid {pid}).")
         print_status(serial)
         return 0
+    ensure_forward(serial)
+    ensure_app(serial)
     if foreground:
         BridgeDaemon(serial, token).run()
         return 0
-    ensure_forward(serial)
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = dict(os.environ)
     env["PYTHONPATH"] = root + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")

@@ -251,6 +251,88 @@ get_app_package() {
     esac
 }
 
+# ---------------------------------------------------------------- companion
+COMPANION_PKG="com.franklin.mirrorlink"
+COMPANION_LISTENER="${COMPANION_PKG}/${COMPANION_PKG}.MirrorNotificationListener"
+COMPANION_ACCESSIBILITY="${COMPANION_PKG}/${COMPANION_PKG}.PasteAccessibilityService"
+
+companion_apk() {
+    local candidate
+    for candidate in \
+        "${REPO_ROOT}/companion/mirrorlink.apk" \
+        "${REPO_ROOT}/companion/MirrorLink.apk" \
+        "${REPO_ROOT}/mirrorlink.apk"; do
+        [[ -f "${candidate}" ]] && { echo "${candidate}"; return 0; }
+    done
+    return 1
+}
+
+companion_installed() {
+    "${ADB_BIN}" -s "$1" shell pm path "${COMPANION_PKG}" >/dev/null 2>&1
+}
+
+grant_companion_permissions() {
+    local serial="$1"
+    local listeners services
+    "${ADB_BIN}" -s "${serial}" shell pm grant "${COMPANION_PKG}" \
+        android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
+    "${ADB_BIN}" -s "${serial}" shell cmd notification allow_listener \
+        "${COMPANION_LISTENER}" >/dev/null 2>&1 || true
+
+    listeners=$("${ADB_BIN}" -s "${serial}" shell settings get secure \
+        enabled_notification_listeners 2>/dev/null | tr -d '\r')
+    if [[ "${listeners}" != *"${COMPANION_LISTENER}"* ]]; then
+        if [[ -z "${listeners}" || "${listeners}" == "null" ]]; then
+            listeners="${COMPANION_LISTENER}"
+        else
+            listeners="${listeners}:${COMPANION_LISTENER}"
+        fi
+        "${ADB_BIN}" -s "${serial}" shell settings put secure \
+            enabled_notification_listeners "${listeners}" >/dev/null 2>&1 || true
+    fi
+
+    services=$("${ADB_BIN}" -s "${serial}" shell settings get secure \
+        enabled_accessibility_services 2>/dev/null | tr -d '\r')
+    if [[ "${services}" != *"${COMPANION_ACCESSIBILITY}"* ]]; then
+        if [[ -z "${services}" || "${services}" == "null" ]]; then
+            services="${COMPANION_ACCESSIBILITY}"
+        else
+            services="${services}:${COMPANION_ACCESSIBILITY}"
+        fi
+        "${ADB_BIN}" -s "${serial}" shell settings put secure \
+            enabled_accessibility_services "${services}" >/dev/null 2>&1 || true
+    fi
+    "${ADB_BIN}" -s "${serial}" shell settings put secure \
+        accessibility_enabled 1 >/dev/null 2>&1 || true
+}
+
+ensure_companion_app() {
+    local serial="$1"
+    local repair="${2:-false}"
+    local apk
+    if companion_installed "${serial}"; then
+        if [[ "${repair}" == "true" ]]; then
+            grant_companion_permissions "${serial}"
+            log_info "MirrorLink is installed; permissions refreshed."
+        fi
+        return 0
+    fi
+    if ! apk=$(companion_apk); then
+        return 1
+    fi
+    log_info "First run: installing the MirrorLink companion app..."
+    if ! "${ADB_BIN}" -s "${serial}" install -r "${apk}" >/dev/null 2>&1; then
+        log_warn "Could not install the companion app automatically."
+        log_hint "Install it by hand: scripts/install-companion.sh"
+        return 1
+    fi
+    grant_companion_permissions "${serial}"
+    "${ADB_BIN}" -s "${serial}" shell am start -n \
+        "${COMPANION_PKG}/.MainActivity" --ez autostart true >/dev/null 2>&1 || true
+    log_info "MirrorLink installed; notification access granted."
+    return 0
+}
+
 main() {
     local frame="${DEFAULT_FRAME}"
     local height="${DEFAULT_HEIGHT}"
@@ -261,6 +343,7 @@ main() {
     local list_apps=false
     local auto_wifi=false
     local link="auto"
+    local install_companion=false
 
     while [[ $# -gt 0 ]]; do
         case $1 in
@@ -273,6 +356,7 @@ main() {
             --auto-wifi) auto_wifi=true; shift ;;
             --link) link=true; shift ;;
             --no-link) link=false; shift ;;
+            --install-companion) install_companion=true; shift ;;
             --list-apps) list_apps=true; shift ;;
             -*) log_err "Unknown option: $1"; exit 1 ;;
             *)
@@ -299,6 +383,11 @@ main() {
 
     if [[ -z "${serial}" ]]; then
         serial=$(pick_device) || exit 1
+    fi
+
+    if [[ "${install_companion}" == "true" ]]; then
+        ensure_companion_app "${serial}" true
+        exit $?
     fi
 
     if [[ "${auto_wifi}" == "true" && "${serial}" != *:* ]]; then
@@ -336,15 +425,17 @@ main() {
     [[ "${stay_awake}" == "true" ]] && args+=(--power-off-on-close)
 
     # MirrorLink bridge: clipboard images + phone notifications on the PC.
-    # Auto-on when the companion app is installed; --link / --no-link override.
+    # Auto-on when the app is installed, or when the bundled APK can install
+    # it on first run. --link / --no-link override.
     if [[ "${link}" == "auto" ]]; then
-        if "${ADB_BIN}" -s "${serial}" shell pm path com.franklin.mirrorlink >/dev/null 2>&1; then
+        if companion_installed "${serial}" || companion_apk >/dev/null 2>&1; then
             link=true
         else
             link=false
         fi
     fi
     if [[ "${link}" == "true" ]]; then
+        ensure_companion_app "${serial}" || true
         log_info "Starting MirrorLink bridge (clipboard images + notifications)..."
         if ! PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
                 "${PYTHON_BIN}" -m scrcx.companion start --serial "${serial}" >/dev/null 2>&1; then
@@ -372,8 +463,9 @@ Options:
   --app PKG           Launch specific app in flex mode (aliases: yt, ig, tw, wa, tg, dc, sp, nm, gm, maps, chrome)
   --stay-awake        Turn screen off when window closes (--power-off-on-close)
   --auto-wifi         Auto-connect to phone WiFi after USB auth
-  --link              Start MirrorLink bridge (auto by default when app installed)
+  --link              Start MirrorLink bridge (default: auto; installs the bundled app on first run)
   --no-link           Do not start the MirrorLink bridge
+  --install-companion Install/repair the bundled MirrorLink app and exit
   --list-apps         List installed user apps and exit
 
 Examples:
