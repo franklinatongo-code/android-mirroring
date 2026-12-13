@@ -197,6 +197,172 @@ def app_on_display(serial, pkg, display_id):
     return bool(tm and tm.group(1) == pkg)
 
 
+def wait_app_on_display(serial, pkg, display_id, timeout=4.0):
+    """Poll until *pkg* is the top app on *display_id*; never assume."""
+    deadline = time.time() + max(0.0, timeout)
+    while True:
+        if app_on_display(serial, pkg, display_id):
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.3)
+
+
+def tasks_on_display(serial, display_id, pkg=None):
+    """Root task ids on a display, optionally only for one package."""
+    if display_id is None:
+        return []
+    out = _adb_quiet(serial, "shell", "dumpsys", "activity", "activities",
+                     timeout=30)
+    tasks = []
+    current = None
+    for line in out.splitlines():
+        m = re.match(r"\s*Display #(\d+) \(activities from top to bottom\)",
+                     line)
+        if m:
+            current = int(m.group(1))
+            continue
+        if current != display_id:
+            continue
+        # Root tasks are the two-space "* Task{...}" lines.
+        m = re.match(r"  \* Task\{([^}]*)", line)
+        if not m:
+            continue
+        fields = m.group(1)
+        tid = re.search(r"#(\d+)", fields)
+        if not tid:
+            continue
+        owner = re.search(r"A=\d+:([A-Za-z0-9._]+)", fields)
+        owner_pkg = owner.group(1) if owner else ""
+        if pkg and owner_pkg != pkg:
+            continue
+        tasks.append((int(tid.group(1)), "visible=true" in fields))
+    return tasks
+
+
+def prune_display_tasks(serial, pkg, display_id):
+    """Leave one task for *pkg* on the mirror display (the visible one)."""
+    tasks = tasks_on_display(serial, display_id, pkg)
+    if len(tasks) <= 1:
+        return
+    visible = [tid for tid, vis in tasks if vis]
+    keep = max(visible) if visible else max(tid for tid, _ in tasks)
+    for tid, _ in tasks:
+        if tid != keep:
+            _adb_quiet(serial, "shell", "am", "stack", "remove", str(tid),
+                       timeout=15)
+
+
+def notification_request_intent(serial, key):
+    """Read a notification's content intent from Android's dumpsys.
+
+    Android prints the PendingIntent's base Intent (action, data, component,
+    flags), which is enough for deep-link style targets such as WhatsApp
+    chats, YouTube videos, and app deep links.  Extras are not printed.
+    """
+    if not key:
+        return None
+    out = _adb_quiet(serial, "shell", "dumpsys", "notification", "--noredact",
+                     timeout=40)
+    idx = out.find("key=" + key)
+    if idx < 0:
+        return None
+    start = out.rfind("NotificationRecord(", 0, idx)
+    if start < 0:
+        start = max(0, idx - 2000)
+    end = out.find("NotificationRecord(", idx)
+    block = out[start:end if end >= 0 else len(out)]
+    m = re.search(
+        r"contentIntent=PendingIntent\{[0-9a-fA-F]+:\s*PendingIntentRecord\{"
+        r"([0-9a-fA-F]+)\s+([^\s]+)\s+(\w+)", block)
+    if not m or m.group(3) != "startActivity":
+        return None
+    rid = m.group(1)
+    intents = _adb_quiet(serial, "shell", "dumpsys", "activity", "intents",
+                         timeout=40)
+    ridx = intents.find("PendingIntentRecord{%s " % rid)
+    if ridx < 0:
+        return None
+    tail = intents[ridx:]
+    nxt = re.search(r"\n\s*#\d+:\s*PendingIntentRecord\{", tail)
+    if nxt:
+        tail = tail[:nxt.start()]
+    im = re.search(r"\n\s*requestIntent=(.+)", tail)
+    if not im:
+        return None
+    line = im.group(1).strip()
+
+    def grab(name):
+        g = re.search(r"(?:^|\s)" + name + r"=(\S+)", line)
+        return g.group(1) if g else None
+
+    flags = grab("flg")
+    cats = re.search(r"(?:^|\s)cat=\[([^\]]*)\]", line)
+    return {
+        "pkg": m.group(2),
+        "action": grab("act"),
+        "data": grab("dat"),
+        "type": grab("typ"),
+        "component": grab("cmp"),
+        "intent_pkg": grab("pkg"),
+        "flags": int(flags, 16) if flags and flags.lower().startswith("0x") else 0,
+        "categories": [c for c in (cats.group(1).split(",") if cats else [])
+                       if c],
+    }
+
+
+def launch_notification_intent(serial, key, display_id, fallback_pkg="",
+                               logfn=log):
+    """Start the notification's own intent on the mirror display.
+
+    This goes through ``adb shell am start``, so the background-activity
+    check that can block the companion's PendingIntent does not apply.  The
+    mirror gets a second, independent task, which is what enables two
+    different views of the same app at once.
+    """
+    if not display_id:
+        return False
+    info = notification_request_intent(serial, key)
+    if not info:
+        return False
+    target = info.get("component") or ""
+    target_pkg = info.get("pkg") or (
+        target.split("/", 1)[0] if "/" in target else fallback_pkg)
+    if not target_pkg:
+        return False
+    if not (target or info.get("action") or info.get("data")):
+        return False
+    existing = tasks_on_display(serial, display_id, target_pkg)
+    flags = (info.get("flags") or 0) & ~0x08000000
+    flags |= 0x10000000  # NEW_TASK
+    if not existing:
+        flags |= 0x08000000  # MULTIPLE_TASK: create the mirror-side view
+    args = ["shell", "am", "start", "--display", str(display_id),
+            "-f", "0x%08x" % flags]
+    if info.get("action"):
+        args += ["-a", info["action"]]
+    if info.get("data"):
+        args += ["-d", info["data"]]
+    if info.get("type"):
+        args += ["-t", info["type"]]
+    if target:
+        args += ["-n", target]
+    for cat in info.get("categories") or []:
+        args += ["-c", cat]
+    try:
+        _adb(serial, *args, timeout=30)
+    except Exception as exc:
+        logfn(f"exact launch failed for {target_pkg}: {exc}")
+        return False
+    if not wait_app_on_display(serial, target_pkg, display_id, 4):
+        logfn(f"exact launch did not reach display {display_id}: {target_pkg}")
+        return False
+    prune_display_tasks(serial, target_pkg, display_id)
+    logfn(f"opened {target_pkg} at its notification item "
+          f"on display {display_id}")
+    return True
+
+
 def ensure_forward(serial):
     out = _adb_quiet(serial, "forward", "--list")
     if f"tcp:{PORT} tcp:{PORT}" not in out:
@@ -317,18 +483,36 @@ def resolve_launcher(serial, pkg):
 
 
 def bring_app_to_display(serial, pkg, display_id, logfn=log):
+    """Open *pkg* on the mirror display and prove it is really there.
+
+    A start with an existing task on that display reuses it.  When the app
+    only has a task on the phone display, Android ignores the requested
+    display; MULTIPLE_TASK is the only way to get a second, independent
+    view.  That is the two-view behavior MirrorLink is built around, so use
+    it deliberately and verify the result instead of trusting ``am``.
+    """
     if not display_id or not pkg:
         return False
+    if app_on_display(serial, pkg, display_id):
+        return True
     comp = resolve_launcher(serial, pkg)
     if not comp:
         logfn(f"cannot resolve launcher for {pkg}")
         return False
-    _adb_quiet(serial, "shell", "am", "start", "--display", str(display_id),
-               "-a", "android.intent.action.MAIN",
-               "-c", "android.intent.category.LAUNCHER",
-               "-n", comp, timeout=20)
-    logfn(f"opened {comp} on display {display_id}")
-    return True
+    existing = tasks_on_display(serial, display_id, pkg)
+    flags = "0x10000000" if existing else "0x1c000000"
+    for _ in range(2):
+        _adb_quiet(serial, "shell", "am", "start", "--display",
+                   str(display_id), "-f", flags,
+                   "-a", "android.intent.action.MAIN",
+                   "-c", "android.intent.category.LAUNCHER",
+                   "-n", comp, timeout=20)
+        if wait_app_on_display(serial, pkg, display_id, 4):
+            prune_display_tasks(serial, pkg, display_id)
+            logfn(f"opened {comp} on display {display_id}")
+            return True
+    logfn(f"could not open {pkg} on display {display_id}")
+    return False
 
 
 def raise_mirror(logfn=log):
@@ -1055,49 +1239,54 @@ class BridgeDaemon:
             return False, "failed"
         event = event or self.presenter.find(key) or {}
         did = resolve_display_id(self.serial, self._display_cache, self.log)
+        if did is None:
+            # A dumpsys read during display transition can miss it; retry once
+            # without the cache before concluding there is no mirror.
+            did = resolve_display_id(self.serial, None, self.log)
         self._write_status(display_id=did)
         pkg = event.get("pkg") or ""
-        # Android only lets an app's notification PendingIntent start an
-        # activity when that app is considered visible; otherwise the launch
-        # is aborted as a background activity start. Open the app in the
-        # mirror first, then send the notification's intent, so it lands on
-        # the exact item (video, chat, mail...) on the mirror display. This
-        # is the same user-visible model as iPhone Mirroring.
+        if not pkg:
+            info = notification_request_intent(self.serial, key)
+            pkg = (info or {}).get("pkg") or ""
+        is_chat = bool(event.get("conversation")) or (
+            event.get("category") or "").lower() in ("msg", "email", "social", "call")
+        # Pre-open on the mirror so the notification PendingIntent is allowed
+        # to start its activity there. bring_app_to_display verifies the app
+        # is actually visible; a log line alone is not proof.
         if did and pkg and not app_on_display(self.serial, pkg, did):
-            if bring_app_to_display(self.serial, pkg, did, self.log):
-                deadline = time.time() + 4.0
-                while time.time() < deadline:
-                    time.sleep(0.3)
-                    if app_on_display(self.serial, pkg, did):
-                        break
-                self.log(f"pre-opened {pkg} on display {did}")
+            bring_app_to_display(self.serial, pkg, did, self.log)
         try:
             ack = self.client.open_notification(key, did)
         except Exception as exc:
             log(f"open_notification failed: {exc}")
             ack = {"ok": False, "error": str(exc)}
         detail = ack.get("detail") or ""
-        log(f"open {event.get('pkg') or key}: "
-            f"{detail or ack.get('error') or 'unknown'}")
-        is_chat = bool(event.get("conversation")) or (
-            event.get("category") or "").lower() in ("msg", "email", "social", "call")
+        error = ack.get("error") or ""
+        log(f"companion open {pkg or key}: {detail or error or 'unknown'}"
+            + (f" ({error})" if error and detail and detail != error else ""))
+        if ack.get("ok") and not did:
+            # No mirror is running: the app opened on the phone itself.
+            return True, "phone"
         if ack.get("ok") and detail == "pending-intent-display":
+            if wait_app_on_display(self.serial, pkg, did, 4):
+                raise_mirror(self.log)
+                return True, "chat" if is_chat else "app"
+            log(f"notification intent did not reach display {did}: {pkg}")
+        # The companion stores PendingIntents in memory; an app update or a
+        # removal race can drop one. Read the same notification intent from
+        # Android and start it as shell, bypassing the background-start check.
+        if did and launch_notification_intent(self.serial, key, did, pkg,
+                                              self.log):
             raise_mirror(self.log)
             return True, "chat" if is_chat else "app"
-        if ack.get("ok"):
-            # PendingIntent opened, but likely on the phone display.
-            if did and pkg:
-                bring_app_to_display(self.serial, pkg, did, self.log)
-                raise_mirror(self.log)
-                return True, "app"
-            # No mirror: the app opened on the phone itself.
-            return True, "phone"
-        # The app has no PendingIntent (e.g. cleared notification): try the
-        # launcher on the mirror display directly.
-        if did and pkg and bring_app_to_display(self.serial, pkg, did, self.log):
+        if did and pkg and bring_app_to_display(self.serial, pkg, did,
+                                                self.log):
             raise_mirror(self.log)
             return True, "app"
-        log(f"open failed for {key}: {ack.get('error')}")
+        if ack.get("ok"):
+            # It launched somewhere (normally the phone display).
+            return True, "phone"
+        log(f"open failed for {key}: {error or 'no launchable intent'}")
         return False, "failed"
 
     def dismiss_key(self, key):

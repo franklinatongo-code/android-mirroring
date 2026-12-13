@@ -137,15 +137,22 @@ notifications, with no allowlist and no per-app setup:
   there, then sends the notification's own intent with
   `setLaunchDisplayId`. Android only allows that launch when the creator app is
   visible — the pre-open is what makes every app work without special
-  permissions. The PC notification is then replaced with a toast:
+  permissions. If the phone app's in-memory store has lost that
+  `PendingIntent`, the bridge reads the same intent from Android and starts
+  it on the mirror display as shell, which is not subject to the
+  background-activity rule. The PC notification is then replaced with a toast:
   **“Now in chat with <name>”** for chat apps, or
   **“Opened <app> in the mirror”** for everything else.
 - **Dismiss** sends the dismiss command back to Android, so the notification
   disappears from the phone too.
 - If the mirror is not running, **Open** still opens the app on the phone and
   says so in the confirmation.
-- If the notification was already cleared and has no `PendingIntent`, the
-  bridge falls back to the app's launcher activity on the mirror display.
+- If the notification has no launchable intent at all, the bridge falls back
+  to the app's launcher activity on the mirror display.
+- The mirror is a real second Android display. An app can keep its task on the
+  phone and open a second, independent task on the mirror, so the phone can
+  stay on one WhatsApp chat while the mirror opens another. Whether Android
+  permits that second task depends on the app's launch mode.
 - Reconnects do not replay old notifications: what was shown is remembered in
   `~/.local/state/scrcx/link-seen.json` (24 h, max 500 entries).
 - At most five notifications are kept on screen; older ones are closed as new
@@ -194,11 +201,14 @@ PC clipboard ── wl-paste / xclip ─┐
   and the CLI talks to the daemon through a local Unix socket.
 - For **Open**, the bridge reads the scrcpy display id from `dumpsys display`
   (fallback: `dumpsys activity activities`) each time, so it survives mirror
-  restarts. It launches the notifying app there with `am start --display`,
-  waits until `dumpsys` reports it as the top app on that display, then asks
-  the phone app to send the notification's `PendingIntent` with
-  `ActivityOptions.setLaunchDisplayId`. That two-step launch is what gets past
-  Android's background-activity rule and lands on the exact item.
+  restarts. It launches the notifying app there with `am start --display` and
+  waits until `dumpsys` confirms it is the top app on that display. It then
+  asks the phone app to send the notification's `PendingIntent` with
+  `ActivityOptions.setLaunchDisplayId`. If that fails (the in-memory
+  `PendingIntent` store can lose an entry), the bridge reads the intent from
+  `dumpsys` and starts it on the mirror display itself; shell is not subject
+  to the background-activity rule, so the exact item still opens. Older tasks
+  for that app are pruned, leaving one task on the mirror.
 - `xdotool` is used, when present, to raise the mirror window after opening a
   chat. It is optional.
 
