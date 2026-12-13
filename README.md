@@ -44,8 +44,8 @@ Grab the self-contained **Full Offline Edition**. Nothing is downloaded or insta
 
 | Format | Size | Checksum |
 |--------|------|----------|
-| `full-sendable-offline-launch.zip` | ~103 MB | `622012dc…` |
-| `full-sendable-offline-launch.tar.gz` | ~80 MB | `6c6f50fc…` |
+| `full-sendable-offline-launch.zip` | ~103 MB | `65a8caa4…` |
+| `full-sendable-offline-launch.tar.gz` | ~80 MB | `f6a2a7e0…` |
 
 Get it from the **[Releases page](https://github.com/franklinatongo-code/android-mirroring/releases/latest)**.
 
