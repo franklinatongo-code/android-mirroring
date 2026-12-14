@@ -40,16 +40,17 @@
 
 ## Download — ready to run (offline)
 
-Grab the self-contained **Full Offline Edition**. Nothing is downloaded or installed at runtime:
+**Easiest:** download the single-file **AppImage**, allow it to run, and double-click it. The first launch installs the app to `~/.local/share/android-mirror` (about 180 MB) and adds an **Android Mirror** menu/desktop icon. Nothing is downloaded at runtime, and you can delete the AppImage afterward.
 
 | Format | Size | Checksum |
 |--------|------|----------|
-| `full-sendable-offline-launch.zip` | ~103 MB | `65a8caa4…` |
-| `full-sendable-offline-launch.tar.gz` | ~80 MB | `f6a2a7e0…` |
+| `Android-Mirror-x86_64.AppImage` | ~76 MB | `de690af2…` |
+| `full-sendable-offline-launch.zip` | ~103 MB | `7b9d736f…` |
+| `full-sendable-offline-launch.tar.gz` | ~80 MB | `5de8bcee…` |
 
 Get it from the **[Releases page](https://github.com/franklinatongo-code/android-mirroring/releases/latest)**.
 
-It bundles scrcpy 5.0.1, adb, a portable Python 3.12 with Tkinter/Pillow/python-xlib, and the frame artwork. Extract it, run `./install.sh`, then click **Android Mirror** — nothing is downloaded or installed at runtime. 64-bit Linux (X11 or Wayland/XWayland).
+Every format bundles scrcpy 5.0.1, adb, a portable Python 3.12 with Tkinter/Pillow/python-xlib, and the frame artwork. The AppImage installs itself in one click; the archives are portable folders for advanced users. 64-bit Linux (X11 or Wayland/XWayland).
 
 ---
 
@@ -71,6 +72,16 @@ It bundles scrcpy 5.0.1, adb, a portable Python 3.12 with Tkinter/Pillow/python-
 
 ## Quick start
 
+### One-click AppImage (recommended)
+
+1. Download `Android-Mirror-x86_64.AppImage`.
+2. If double-click does not run it: right-click → **Properties** → **Permissions** → **Allow executing file as program**.
+3. Double-click it. The first launch adds the **Android Mirror** icon and opens the mirror.
+
+No terminal, extraction, `adb` setup, or Python install is needed. If the phone is not ready, the app shows the four steps to enable USB debugging and a **Try again** button.
+
+### From source
+
 ```bash
 # Clone
 git clone https://github.com/franklinatongo-code/android-mirroring.git
@@ -83,7 +94,7 @@ cd android-mirroring
 ./bin/scrcpy-launcher
 ```
 
-**Requirements:** Linux with X11 (Wayland via XWayland), `adb` in PATH, Android phone connected via USB with USB debugging enabled, and accept the authorization prompt on the phone. After the first wired launch, the saved Wi-Fi fallback can reconnect without the cable.
+**Requirements:** Linux with X11 (Wayland via XWayland), an Android phone, and USB debugging enabled. The AppImage and offline archives bundle adb, scrcpy and Python; a source checkout needs `adb` in PATH. Accept the authorization prompt on the phone. After the first wired launch, the saved Wi-Fi fallback can reconnect without the cable.
 
 **Wireless fallback:** while the phone is on USB, the launcher quietly prepares a local Wi-Fi ADB connection and remembers the phone's address. If the cable is pulled, notifications switch to Wi-Fi and the mirror reopens there. This is local-network only — no internet or cloud. Opt out with `--no-auto-wifi`.
 

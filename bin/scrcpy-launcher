@@ -285,7 +285,11 @@ pick_device() {
     fi
 
     if [[ ${#devices[@]} -eq 0 ]]; then
-        log_err "No authorized devices. Enable USB debugging, accept prompt, or run 'adb tcpip 5555' then 'adb connect IP:5555'"
+        log_err "No phone found."
+        log_hint "1. Connect the phone with a USB data cable."
+        log_hint "2. On the phone: Settings > About phone > tap Build number 7 times."
+        log_hint "3. Settings > Developer options > enable USB debugging."
+        log_hint "4. Tap Allow on the phone, then start Android Mirror again."
         return 1
     elif [[ ${#devices[@]} -eq 1 ]]; then
         echo "${devices[0]}"
@@ -422,6 +426,7 @@ main() {
 
     while [[ $# -gt 0 ]]; do
         case $1 in
+            --help|-h) show_help; exit 0 ;;
             --flex) flex=true; shift ;;
             --frame) frame="${2:-pixel_9}"; shift 2 ;;
             --height) height="${2:-90%}"; shift 2 ;;
@@ -569,8 +574,7 @@ main() {
     done
 }
 
-# Show help if no args and not in pipe
-if [[ $# -eq 0 && -t 0 ]]; then
+show_help() {
     cat <<EOF
 Android Mirror Launcher — Portable Edition
 
@@ -606,7 +610,6 @@ Wireless fallback:
   notification bridge over Wi-Fi automatically. Use --no-auto-wifi to
   keep the session USB-only.
 EOF
-    exit 0
-fi
+}
 
 main "$@"

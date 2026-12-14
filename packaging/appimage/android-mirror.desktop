@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Android Mirror
+Comment=Framed live Android phone mirror
+Exec=android-mirror
+Icon=android-mirror
+Terminal=false
+Categories=AudioVideo;
+StartupNotify=true
+StartupWMClass=scrcx
+X-AppImage-Version=1.4.0

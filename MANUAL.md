@@ -1,5 +1,18 @@
 # scrcpy-x — User Manual (plain English)
 
+## Install the easy way
+
+Download `Android-Mirror-x86_64.AppImage`, allow it to run, and double-click it. The first launch installs the app to `~/.local/share/android-mirror` (about 180 MB) and adds an **Android Mirror** menu/desktop icon. No terminal, extraction, or Python install is needed, and you can delete the AppImage afterward.
+
+To remove it completely:
+
+```
+rm -rf ~/.local/share/android-mirror
+rm -f ~/.local/share/applications/android-mirror.desktop
+rm -f ~/.local/share/icons/hicolor/256x256/apps/android-mirror.png
+rm -f ~/.local/share/pixmaps/android-mirror.png
+```
+
 This is your phone↔PC bridge. Everything is a command starting with:
 
 ```

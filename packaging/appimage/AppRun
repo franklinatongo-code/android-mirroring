@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# AppRun for the Android Mirror AppImage.
+#
+# First run installs the bundle into ~/.local/share/android-mirror (about
+# 180 MB), creates a normal desktop/menu entry, then launches.  Later runs
+# use the installed copy directly.  This keeps adb, scrcpy and the
+# notification bridge off the read-only AppImage mount, so closing the app
+# never leaves the image mounted.
+
+set -uo pipefail
+
+HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+BUNDLE="${HERE}/usr"
+APP_ID="android-mirror"
+DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+BASE="${DATA_HOME}/android-mirror"
+CURRENT="${BASE}/current"
+VERSION="$(tr -cd 'A-Za-z0-9._-' < "${BUNDLE}/VERSION" 2>/dev/null || true)"
+VERSION="${VERSION:-unknown}"
+TARGET="${BASE}/${VERSION}"
+STATE_DIR="${XDG_STATE_HOME:-${HOME}/.local/state}/scrcx"
+LOG="${STATE_DIR}/appimage-launch.log"
+mkdir -p "${STATE_DIR}" 2>/dev/null || true
+
+show_error_dialog() {
+    local title="$1" message="$2" py=""
+    [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || return 1
+    if [[ -x "${BUNDLE}/python/bin/python3" ]]; then
+        py="${BUNDLE}/python/bin/python3"
+    elif [[ -x "${CURRENT}/python/bin/python3" ]]; then
+        py="${CURRENT}/python/bin/python3"
+    fi
+    [[ -n "${py}" ]] || return 1
+
+    "${py}" - "${title}" "${message}" <<'PY'
+import sys
+import tkinter as tk
+from tkinter import messagebox
+
+root = tk.Tk()
+root.withdraw()
+messagebox.showerror(sys.argv[1], sys.argv[2])
+root.destroy()
+PY
+}
+
+show_failure() {
+    # In a terminal, the normal colored log is more useful than a dialog.
+    if [[ -t 1 || -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+        return 1
+    fi
+    local py="${CURRENT}/python/bin/python3"
+    [[ -x "${py}" ]] || py="${BUNDLE}/python/bin/python3"
+    [[ -x "${py}" ]] || return 1
+
+    "${py}" - "${LOG}" <<'PY'
+import re
+import sys
+import tkinter as tk
+from tkinter import scrolledtext
+
+try:
+    with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
+        log_text = fh.read()[-5000:]
+except OSError:
+    log_text = "No log was captured."
+log_text = re.sub(r"\x1b\[[0-9;]*m", "", log_text)
+
+root = tk.Tk()
+root.title("Android Mirror")
+root.geometry("640x460")
+root.minsize(520, 380)
+
+frame = tk.Frame(root, padx=18, pady=14)
+frame.pack(fill="both", expand=True)
+
+tk.Label(frame, text="Android Mirror couldn't start",
+         font=("Sans", 16, "bold"), anchor="w").pack(fill="x")
+tk.Label(
+    frame,
+    text=("The most common reason is that the phone isn't connected or "
+          "USB debugging isn't allowed.\n\n"
+          "1. Connect the phone with a USB data cable.\n"
+          "2. On the phone: Settings > About phone > tap Build number 7 times.\n"
+          "3. Settings > Developer options > enable USB debugging.\n"
+          "4. Tap Allow on the phone, then click Try again."),
+    justify="left", anchor="w", pady=8,
+).pack(fill="x")
+
+details = scrolledtext.ScrolledText(frame, height=10, wrap="word")
+details.insert("1.0", log_text)
+details.configure(state="disabled")
+details.pack(fill="both", expand=True, pady=(4, 10))
+
+buttons = tk.Frame(frame)
+buttons.pack(fill="x")
+
+answer = {"retry": False}
+
+def close():
+    root.destroy()
+
+def retry():
+    answer["retry"] = True
+    root.destroy()
+
+tk.Button(buttons, text="Close", command=close).pack(side="right")
+tk.Button(buttons, text="Try again", command=retry,
+          default="active").pack(side="right", padx=(0, 8))
+root.bind("<Escape>", lambda _event: close())
+root.mainloop()
+sys.exit(0 if answer["retry"] else 1)
+PY
+}
+
+install_bundle() {
+    if [[ -x "${TARGET}/run.sh" && -x "${TARGET}/bin/scrcpy-launcher" ]]; then
+        [[ -e "${CURRENT}" && ! -L "${CURRENT}" ]] && rm -rf "${CURRENT}"
+        ln -sfn "${TARGET}" "${CURRENT}"
+        return 0
+    fi
+
+    local tmp="${BASE}/.install-${VERSION}-$$"
+    rm -rf "${tmp}"
+    mkdir -p "${tmp}" || return 1
+    if ! cp -a "${BUNDLE}/." "${tmp}/"; then
+        rm -rf "${tmp}"
+        return 1
+    fi
+    rm -rf "${tmp}/scrcx/__pycache__"
+    printf '%s\n' "${VERSION}" > "${tmp}/VERSION"
+    chmod +x "${tmp}/run.sh" "${tmp}/bin/scrcpy-launcher" \
+             "${tmp}/bin/scrcx" "${tmp}/scripts/"*.sh \
+             "${tmp}/scrcpy/adb" "${tmp}/scrcpy/scrcpy-real" \
+             "${tmp}/python/bin/python3.12" 2>/dev/null || true
+
+    rm -rf "${TARGET}"
+    if ! mv "${tmp}" "${TARGET}"; then
+        rm -rf "${tmp}"
+        return 1
+    fi
+    [[ -e "${CURRENT}" && ! -L "${CURRENT}" ]] && rm -rf "${CURRENT}"
+    ln -sfn "${TARGET}" "${CURRENT}"
+}
+
+install_desktop_entry() {
+    local apps="${DATA_HOME}/applications"
+    local icons="${DATA_HOME}/icons/hicolor/256x256/apps"
+    local pixmaps="${DATA_HOME}/pixmaps"
+    mkdir -p "${apps}" "${icons}" "${pixmaps}" 2>/dev/null || return 0
+
+    cp -f "${BUNDLE}/${APP_ID}.png" "${icons}/${APP_ID}.png" 2>/dev/null || true
+    cp -f "${BUNDLE}/${APP_ID}.png" "${pixmaps}/${APP_ID}.png" 2>/dev/null || true
+
+    local exec_path
+    # Desktop Entry Exec quoting: spaces/quotes are literal inside quotes,
+    # and a percent sign must be doubled so it is not read as a field code.
+    exec_path=$(printf '%s' "${CURRENT}/run.sh" \
+        | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g')
+
+    cat > "${apps}/${APP_ID}.desktop" <<EOF
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Android Mirror
+Comment=Framed live Android phone mirror
+Exec="${exec_path}"
+Icon=${APP_ID}
+Terminal=false
+Categories=AudioVideo;
+StartupNotify=true
+StartupWMClass=scrcx
+EOF
+    chmod +x "${apps}/${APP_ID}.desktop" 2>/dev/null || true
+
+    if [[ -d "${HOME}/Desktop" ]]; then
+        cp -f "${apps}/${APP_ID}.desktop" "${HOME}/Desktop/Android Mirror.desktop" 2>/dev/null || true
+        chmod +x "${HOME}/Desktop/Android Mirror.desktop" 2>/dev/null || true
+        gio set "${HOME}/Desktop/Android Mirror.desktop" metadata::trusted true 2>/dev/null || true
+    fi
+    update-desktop-database "${apps}" >/dev/null 2>&1 || true
+}
+
+if ! install_bundle; then
+    message="Android Mirror could not install to ${BASE}. Check that you have about 200 MB free and that your home folder is writable."
+    printf '%s\n' "${message}" > "${LOG}" 2>/dev/null || true
+    if [[ -t 1 ]]; then
+        printf '%s\n' "${message}" >&2
+    else
+        show_error_dialog "Android Mirror" "${message}"
+    fi
+    exit 1
+fi
+
+install_desktop_entry
+
+while true; do
+    "${CURRENT}/run.sh" "$@" 2>&1 | tee "${LOG}"
+    rc=${PIPESTATUS[0]}
+    [[ ${rc} -eq 0 ]] && exit 0
+    if show_failure; then
+        continue
+    fi
+    exit "${rc}"
+done
