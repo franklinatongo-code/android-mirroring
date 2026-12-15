@@ -44,9 +44,9 @@
 
 | Format | Size | Checksum |
 |--------|------|----------|
-| `Android-Mirror-x86_64.AppImage` | ~76 MB | `de690af2…` |
-| `full-sendable-offline-launch.zip` | ~103 MB | `7b9d736f…` |
-| `full-sendable-offline-launch.tar.gz` | ~80 MB | `5de8bcee…` |
+| `Android-Mirror-x86_64.AppImage` | ~76 MB | `aff25f6d…` |
+| `full-sendable-offline-launch.zip` | ~103 MB | `8ab644bf…` |
+| `full-sendable-offline-launch.tar.gz` | ~80 MB | `56779095…` |
 
 Get it from the **[Releases page](https://github.com/franklinatongo-code/android-mirroring/releases/latest)**.
 

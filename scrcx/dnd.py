@@ -317,7 +317,7 @@ class DropListener:
 class PushManager:
     """Push dropped paths to the phone and share the first file with the app."""
 
-    def __init__(self, serial, adb, on_status, log=print):
+    def __init__(self, serial, adb, on_status, log=print, display_id=None):
         self.serial = serial
         self.adb = adb
         self.on_status = on_status
@@ -325,6 +325,11 @@ class PushManager:
         self._queue = queue.Queue()
         self._thread = None
         self._lock = threading.Lock()
+        # This mirror's own virtual display, read from scrcpy's startup log.
+        # Without it, several app windows all resolve to the first scrcpy
+        # display and drops land in the wrong app.
+        self._fixed_display_id = (
+            int(display_id) if display_id is not None else None)
         self._display_cache = None
         self._display_cache_time = 0.0
         self._pending = []
@@ -641,6 +646,11 @@ class PushManager:
 
     def _display_id(self, force=False):
         now = time.time()
+        # scrcpy told us exactly which display it created for this window.
+        # Trust it even when force=True: another mirror's display may be the
+        # first match in dumpsys.
+        if self._fixed_display_id is not None:
+            return self._fixed_display_id
         # The virtual display lives exactly as long as this mirror process,
         # so resolve it once and keep it.
         if not force and self._display_cache is not None:

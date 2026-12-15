@@ -564,7 +564,10 @@ def _launch_scrcpy(binary, serial, art, title, max_size, fps, audio, app_package
     # Use phone screen size as the virtual display size (starts at phone size, resizable like rolling phones)
     vw, vh = art.screen_size
     os.makedirs(TMP, exist_ok=True)
-    log_path = os.path.join(TMP, "scrcpy-phone.log")
+    # One log per mirror process.  Two app windows used to share
+    # scrcpy-phone.log, so one overwrote the other's display id and DND
+    # could target the wrong virtual display.
+    log_path = os.path.join(TMP, f"scrcpy-phone-{os.getpid()}.log")
     last_error = ""
 
     for name, flags in _audio_candidates(serial, audio):
@@ -595,8 +598,26 @@ def _launch_scrcpy(binary, serial, art, title, max_size, fps, audio, app_package
         print(f"[phone] scrcpy audio={name} pid={proc.pid} log={log_path} app={app_package or 'mirror'} flex_display={flex_display} display={vw}x{vh}", flush=True)
         wid = _find_window(title, proc, timeout=15.0)
         if wid:
+            # scrcpy logs the exact virtual display it created, e.g.
+            # "[server] INFO: New display: 400x800/150 (id=18)".
+            # Keep this mirror's id so DND shares to the window that was
+            # actually dropped on, not the first scrcpy display it finds.
+            display_id = None
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                try:
+                    with open(log_path, "r", encoding="utf-8",
+                              errors="replace") as fh:
+                        m = re.search(
+                            r"New display:.*?\(id=(\d+)\)", fh.read())
+                    if m:
+                        display_id = int(m.group(1))
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.05)
             _write_audio_cache(serial, name, flags)
-            return proc, wid, name, logf
+            return proc, wid, name, logf, display_id
         last_error = f"scrcpy exited with code {proc.poll()}"
         try:
             proc.terminate()
@@ -623,6 +644,7 @@ class FramedMirror:
         self.proc = None
         self.logf = None
         self.scrcpy_wid = None
+        self.display_id = None
         self.alive = False
         self.flex = flex
         self.app_package = app_package
@@ -766,10 +788,14 @@ class FramedMirror:
         fy = root.winfo_rooty()
 
         tag = f"scrcpy-frame-{serial}-{os.getpid()}"
-        self.proc, self.scrcpy_wid, audio_name, self.logf = _launch_scrcpy(
+        (self.proc, self.scrcpy_wid, audio_name, self.logf,
+         self.display_id) = _launch_scrcpy(
             binary, serial, self.art, tag, max_size, fps, audio, self.app_package, self.power_off_on_close, self.flex
         )
-        print(f"[phone] {'app' if self.app_package else 'mirror'} running (audio={audio_name}) window={self.scrcpy_wid} flex_display={self.flex}", flush=True)
+        print(f"[phone] {'app' if self.app_package else 'mirror'} running "
+              f"(audio={audio_name}) window={self.scrcpy_wid} "
+              f"display={self.display_id} flex_display={self.flex}",
+              flush=True)
 
         # Reparent scrcpy into the holder so frame + video are ONE window:
         # dragging/resizing the frame moves the video with it (no lag).
@@ -819,7 +845,8 @@ class FramedMirror:
         if not os.path.isfile(adb):
             adb = shutil.which("adb") or "adb"
         self._pusher = dnd.PushManager(
-            self.serial, adb, self._dnd_status, log=self._dnd_log)
+            self.serial, adb, self._dnd_status, log=self._dnd_log,
+            display_id=self.display_id)
         self._pusher.prefetch()
         try:
             targets = _toplevel_ids(self.root)
