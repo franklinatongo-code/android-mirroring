@@ -135,7 +135,7 @@ scripts/install-companion.sh             install/grant the app over adb (optiona
 ./bin/scrcx link reset                   clear a broken pairing
 ```
 
-- Copy any picture on the PC → paste it on the phone (text clipboard is still scrcpy's).
+- Copy any picture on the PC — raw image or an image file copied in Files — → paste it on the phone (text clipboard is still scrcpy's).
 - Notifications from **every app** appear on the PC with **Open** (or
   **Open chat** for chat apps) and **Dismiss**. Open brings the app up on the
   mirror display at that notification's exact item — the YouTube video, the

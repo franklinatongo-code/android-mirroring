@@ -9,4 +9,4 @@ Terminal=false
 Categories=AudioVideo;
 StartupNotify=true
 StartupWMClass=scrcx
-X-AppImage-Version=1.4.1
+X-AppImage-Version=1.4.2

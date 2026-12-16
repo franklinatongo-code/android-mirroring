@@ -4,8 +4,8 @@ MirrorLink is the small Android app that closes the last two gaps between the
 phone and the desktop:
 
 - **PC clipboard pictures → phone clipboard.** Copy an image anywhere on the
-  PC (browser, screenshot tool, image viewer) and paste it inside any Android
-  app on the mirrored screen.
+  PC (browser, screenshot tool, image viewer) — or copy a picture **file** in
+  Files/Nautilus — and paste it inside any Android app on the mirrored screen.
 - **Phone notifications → native desktop notifications.** Every app's
   notifications appear on the PC with **Open** (or **Open chat** for chat
   apps) and **Dismiss**. Open launches the app on the mirror display at that
@@ -109,6 +109,7 @@ interaction is needed for the image; paste it somewhere to confirm.
 ### Pictures
 
 1. Copy any picture on the PC (`Ctrl+C` in a browser, screenshot tool, etc.).
+   Copying a picture **file** in Files/Nautilus works the same way.
 2. On the mirrored phone, long-press a text field and choose **Paste** — or
    just `Ctrl+V` if the app supports it.
 3. A short **“Image copied to phone clipboard”** toast confirms the transfer.
@@ -117,6 +118,11 @@ Details:
 
 - The watcher polls the desktop clipboard about twice a second, so copying is
   enough; no extra shortcut.
+- Two clipboard shapes are handled: a raw image (`image/png`, `image/jpeg`,
+  `image/webp`, `image/gif`) and a copied image file exposed as
+  `text/uri-list` / `x-special/gnome-copied-files`. The file is read from disk
+  and sent as an image; `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif` and `.bmp`
+  are recognised.
 - Wayland uses `wl-paste` (package `wl-clipboard`); X11 uses `xclip`. The
   offline edition's host still needs one of them installed.
 - Images above 8 MiB are downscaled with Pillow when available; the app's hard
@@ -276,8 +282,8 @@ package (rare). Open the app manually on the mirror.
 - Is the bridge connected? `./bin/scrcx link status`
 - Is `wl-paste`/`xclip` installed? The watcher logs the failure.
 - Is the image over 20 MiB even after downscaling? It is rejected.
-- On Wayland, some apps copy images as `image/png;charset=utf-8` or only as a
-  file URI; retry from a different app, or use `./bin/scrcx link
+- Copied image files are supported; if an app only offers a URI with an
+  unusual scheme, retry from a different app, or use `./bin/scrcx link
   clipboard-image path/to/pic.png`.
 
 **After a USB reconnect**  

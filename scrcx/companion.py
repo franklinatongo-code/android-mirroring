@@ -29,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import zlib
 
 try:
@@ -602,6 +603,49 @@ def safe_name(name, fallback="clip.png"):
     if "." not in base:
         base += os.path.splitext(fallback)[1] or ".png"
     return base[:120]
+
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+
+
+def _clipboard_uri_paths(text):
+    """Extract local paths from text/uri-list or GNOME copied-files data."""
+    paths = []
+    for line in (text or "").replace("\r", "\n").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or line in ("copy", "cut"):
+            continue
+        if line.startswith("file://"):
+            parsed = urllib.parse.urlparse(line)
+            path = urllib.parse.unquote(parsed.path)
+            if parsed.netloc and parsed.netloc not in ("", "localhost"):
+                path = f"//{parsed.netloc}{path}"
+        elif line.startswith("/"):
+            path = line
+        else:
+            continue
+        if path and path not in paths:
+            paths.append(path)
+    return paths
+
+
+def _image_from_uri_text(text):
+    """Return (mime, bytes) for the first image file in a URI-list."""
+    for path in _clipboard_uri_paths(text):
+        if os.path.splitext(path)[1].lower() not in IMAGE_EXTS:
+            continue
+        try:
+            if not os.path.isfile(path):
+                continue
+            if os.path.getsize(path) > MAX_IMAGE_BYTES:
+                continue
+            with open(path, "rb") as fh:
+                data = fh.read(MAX_IMAGE_BYTES + 1)
+        except OSError:
+            continue
+        if data and len(data) <= MAX_IMAGE_BYTES:
+            return mime_for_name(path), data
+    return None
 
 
 def sha(data):
@@ -1236,12 +1280,24 @@ class ClipboardWatcher(threading.Thread):
         code, types = _run(["wl-paste", "--list-types"], timeout=2)
         if code != 0:
             return None
-        for mime in ("image/png", "image/jpeg"):
+        for mime in ("image/png", "image/jpeg", "image/webp", "image/gif"):
             if mime in types:
                 code, data = _run(["wl-paste", "--no-newline", "--type", mime],
                                   timeout=4, binary=True)
                 if code == 0 and data:
                     return mime, data
+        # Files/Nautilus exposes a copied picture as a file URI, not as
+        # image/png.  Read the image file itself so copying a photo still
+        # lands on the phone clipboard.
+        for mime in ("text/uri-list", "x-special/gnome-copied-files"):
+            if mime not in types:
+                continue
+            code, raw = _run(["wl-paste", "--no-newline", "--type", mime],
+                             timeout=3)
+            if code == 0 and raw:
+                got = _image_from_uri_text(raw)
+                if got:
+                    return got
         return None
 
     def _x11(self):
@@ -1252,13 +1308,23 @@ class ClipboardWatcher(threading.Thread):
             timeout=2)
         if code != 0:
             return None
-        for mime in ("image/png", "image/jpeg"):
+        for mime in ("image/png", "image/jpeg", "image/webp", "image/gif"):
             if mime in types:
                 code, data = _run(
                     ["xclip", "-selection", "clipboard", "-t", mime, "-o"],
                     timeout=4, binary=True)
                 if code == 0 and data:
                     return mime, data
+        for mime in ("text/uri-list", "x-special/gnome-copied-files"):
+            if mime not in types:
+                continue
+            code, raw = _run(
+                ["xclip", "-selection", "clipboard", "-t", mime, "-o"],
+                timeout=3)
+            if code == 0 and raw:
+                got = _image_from_uri_text(raw)
+                if got:
+                    return got
         return None
 
     def _read(self):

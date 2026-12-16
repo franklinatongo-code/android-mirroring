@@ -44,9 +44,9 @@
 
 | Format | Size | Checksum |
 |--------|------|----------|
-| `Android-Mirror-x86_64.AppImage` | ~76 MB | `aff25f6d…` |
-| `full-sendable-offline-launch.zip` | ~103 MB | `8ab644bf…` |
-| `full-sendable-offline-launch.tar.gz` | ~80 MB | `56779095…` |
+| `Android-Mirror-x86_64.AppImage` | ~76 MB | `e9617cb8…` |
+| `full-sendable-offline-launch.zip` | ~103 MB | `ba49a131…` |
+| `full-sendable-offline-launch.tar.gz` | ~80 MB | `17956abb…` |
 
 Get it from the **[Releases page](https://github.com/franklinatongo-code/android-mirroring/releases/latest)**.
 
@@ -114,7 +114,7 @@ cd android-mirroring
 A small companion app (**MirrorLink**, bundled at `companion/mirrorlink.apk`) adds two things on top of the mirror:
 
 ### 📷 PC clipboard pictures → phone
-Copy any image on the PC (`Ctrl+C` in a browser, screenshot tool, …). On the mirrored phone, long-press a text field and **Paste** — the image is there. Text clipboard is still handled by scrcpy and is untouched.
+Copy any image on the PC (`Ctrl+C` in a browser, screenshot tool, …) — or copy a picture **file** in Files/Nautilus. On the mirrored phone, long-press a text field and **Paste** — the image is there. Text clipboard is still handled by scrcpy and is untouched.
 
 ### 📢 Phone notifications → desktop
 Every notification from every app appears on the PC. Clicking **Open** opens
