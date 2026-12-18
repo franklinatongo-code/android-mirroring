@@ -136,11 +136,12 @@ scripts/install-companion.sh             install/grant the app over adb (optiona
 ```
 
 - Copy any picture on the PC — raw image or an image file copied in Files — → paste it on the phone (text clipboard is still scrcpy's).
-- Notifications from **every app** appear on the PC with **Open** (or
-  **Open chat** for chat apps) and **Dismiss**. Open brings the app up on the
-  mirror display at that notification's exact item — the YouTube video, the
-  conversation, the mail — and confirms with a toast. Dismiss clears it on the
-  phone too. No per-app setup; the bridge pre-opens the notifying app so
+- Notifications from **every app** appear on the PC. Click the notification
+  itself (or **Open**; chat apps say **Open chat**) to bring the app up in its
+  own mirror window at that notification's exact item — the YouTube video, the
+  conversation, the mail — and confirm with a toast. With several app windows
+  open, the click targets the window showing that app. **Dismiss** clears it
+  on the phone too. No per-app setup; the bridge pre-opens the notifying app so
   Android allows the intent.
 - Details: `docs/COMPANION-LINK.md`.
 

@@ -320,8 +320,8 @@ def app_on_display(serial, pkg, display_id):
     out = _adb_quiet(serial, "shell", "dumpsys", "activity", "activities",
                      timeout=30)
     m = re.search(
-        r"Display #%d \(activities from top to bottom\):(.*?)"
-        r"(?=\n  Display #|\Z)" % display_id, out, re.S)
+        r"(?m)^[ \t]*Display #%d \(activities from top to bottom\):(.*?)"
+        r"(?=\n[ \t]*Display #|\Z)" % display_id, out, re.S)
     if not m:
         return False
     tm = re.search(r"topResumedActivity=ActivityRecord\{[^ ]+ u0 ([^/ }]+)/",
@@ -688,8 +688,8 @@ def resolve_display_id(serial, cache=None, logfn=log):
     if did is None:
         out = _adb_quiet(serial, "shell", "dumpsys", "activity", "activities", timeout=40)
         for m in re.finditer(
-                r"Display #(\d+) \(activities from top to bottom\):(.*?)"
-                r"(?=\n  Display #|\Z)", out, re.S):
+                r"(?m)^[ \t]*Display #(\d+) \(activities from top to bottom\):(.*?)"
+                r"(?=\n[ \t]*Display #|\Z)", out, re.S):
             if "SecondaryDisplayLauncher" in m.group(2):
                 did = int(m.group(1))
                 break
@@ -699,6 +699,85 @@ def resolve_display_id(serial, cache=None, logfn=log):
         cache["value"] = did
         cache["ts"] = time.time()
     return did
+
+
+def scrcpy_display_ids(serial):
+    """All scrcpy virtual display ids, in Android's own order."""
+    out = _adb_quiet(serial, "shell", "dumpsys", "display", timeout=40)
+    matches = list(re.finditer(
+        r"mUniqueId=virtual:com\.android\.shell,2000,scrcpy", out))
+    ids = []
+    for i, match in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(out)
+        seg = out[match.start():min(end, match.start() + 8000)]
+        lm = re.search(r"mCurrentLayerStack=(\d+)", seg)
+        if lm:
+            did = int(lm.group(1))
+            if did and did not in ids:
+                ids.append(did)
+    return ids
+
+
+def activity_display_blocks(serial):
+    """Map display id -> the activity dump block for that display."""
+    out = _adb_quiet(serial, "shell", "dumpsys", "activity", "activities",
+                     timeout=40)
+    blocks = {}
+    current = None
+    buf = []
+
+    def flush():
+        nonlocal current, buf
+        if current is not None:
+            blocks[current] = "\n".join(buf)
+        current, buf = None, []
+
+    for line in out.splitlines():
+        m = re.match(r"\s*Display #(\d+) \(activities from top to bottom\):",
+                     line)
+        if m:
+            flush()
+            current = int(m.group(1))
+            continue
+        if current is None:
+            continue
+        # The footer and the next top-level dumpsys section contain activities
+        # from other displays; anything captured after them is not this
+        # display's own list.
+        if (re.match(r"\s*Resumed activities in task display areas", line)
+                or (line and not line[0].isspace())):
+            flush()
+            continue
+        buf.append(line)
+    flush()
+    return blocks
+
+
+def resolve_display_for_package(serial, pkg, logfn=log):
+    """Prefer the scrcpy display already showing *pkg*.
+
+    Several app windows each own a virtual display.  Notification opens used
+    to take the first scrcpy display, which hijacked whichever app window
+    happened to be first.  Prefer the display where *pkg* is the resumed app,
+    then one where it still has a task; fall back to the first scrcpy display
+    when the app has no window of its own.
+    """
+    ids = scrcpy_display_ids(serial)
+    if not ids:
+        return resolve_display_id(serial, None, logfn)
+    if pkg:
+        blocks = activity_display_blocks(serial)
+        pat = re.compile(r"(?:^|[\s=:])" + re.escape(pkg) + r"/")
+        # First choice: the app is the resumed/top activity on that display.
+        for did in ids:
+            for line in (blocks.get(did) or "").splitlines():
+                if "topResumedActivity" in line and pat.search(line):
+                    return did
+        # Next choice: the app merely has a task somewhere on that display.
+        for did in ids:
+            if pat.search(blocks.get(did) or ""):
+                return did
+    return ids[0]
 
 
 def resolve_launcher(serial, pkg):
@@ -744,15 +823,24 @@ def bring_app_to_display(serial, pkg, display_id, logfn=log):
     return False
 
 
-def raise_mirror(logfn=log):
-    """Best-effort raise of the Tk mirror window (X11/XWayland)."""
+def raise_mirror(logfn=log, pkg=""):
+    """Best-effort raise of the mirror window, preferring *pkg*'s window."""
     if not shutil.which("xdotool"):
         return
-    code, out = _run(["xdotool", "search", "--name", "Android Mirror"], timeout=4)
-    wids = [w for w in out.split() if w.strip().isdigit()]
+    code, out = _run(["xdotool", "search", "--name", "Android Mirror"],
+                     timeout=4)
+    wids = [w.strip() for w in out.split() if w.strip().isdigit()]
     if not wids:
         return
-    _run(["xdotool", "windowactivate", "--sync", wids[-1]], timeout=4)
+    target = wids[-1]
+    if pkg:
+        want = f"Android Mirror — {pkg}"
+        for wid in reversed(wids):
+            code, name = _run(["xdotool", "getwindowname", wid], timeout=4)
+            if code == 0 and name.strip() == want:
+                target = wid
+                break
+    _run(["xdotool", "windowactivate", "--sync", target], timeout=4)
 
 
 # --------------------------------------------------------------------------
@@ -927,7 +1015,7 @@ class LinkClient:
 # notification presentation
 # --------------------------------------------------------------------------
 
-_ACTION_NAMES = ("open", "dismiss")
+_ACTION_NAMES = ("open", "dismiss", "default")
 
 
 class _Presented:
@@ -1078,7 +1166,7 @@ class NotificationPresenter:
                 pass
             self._close_nid(item.nid)
             return
-        if action != "open":
+        if action not in ("open", "default"):
             return
         ok, mode = False, "failed"
         try:
@@ -1210,6 +1298,7 @@ class NotificationPresenter:
                 "--urgency", "low" if ongoing else "normal",
                 "--expire-time", "15000",
                 "--print-id", "--wait",
+                f"--action=default={open_label}",
                 f"--action=open={open_label}",
                 "--action=dismiss=Dismiss"]
         if replace_id:
@@ -1499,16 +1588,19 @@ class BridgeDaemon:
         if not self.connected():
             return False, "failed"
         event = event or self.presenter.find(key) or {}
-        did = resolve_display_id(self.serial, self._display_cache, self.log)
-        if did is None:
-            # A dumpsys read during display transition can miss it; retry once
-            # without the cache before concluding there is no mirror.
-            did = resolve_display_id(self.serial, None, self.log)
-        self._write_status(display_id=did)
         pkg = event.get("pkg") or ""
         if not pkg:
             info = notification_request_intent(self.serial, key)
             pkg = (info or {}).get("pkg") or ""
+        # Use the app's own mirror window when it has one.  With several
+        # windows open, taking the first scrcpy display opened the app in
+        # whichever window happened to be first.
+        did = resolve_display_for_package(self.serial, pkg, self.log)
+        if did is None:
+            # A dumpsys read during display transition can miss it; retry once
+            # before concluding there is no mirror.
+            did = resolve_display_for_package(self.serial, pkg, self.log)
+        self._write_status(display_id=did)
         is_chat = bool(event.get("conversation")) or (
             event.get("category") or "").lower() in ("msg", "email", "social", "call")
         # Pre-open on the mirror so the notification PendingIntent is allowed
@@ -1530,7 +1622,7 @@ class BridgeDaemon:
             return True, "phone"
         if ack.get("ok") and detail == "pending-intent-display":
             if wait_app_on_display(self.serial, pkg, did, 4):
-                raise_mirror(self.log)
+                raise_mirror(self.log, pkg)
                 return True, "chat" if is_chat else "app"
             log(f"notification intent did not reach display {did}: {pkg}")
         # The companion stores PendingIntents in memory; an app update or a
@@ -1538,11 +1630,11 @@ class BridgeDaemon:
         # Android and start it as shell, bypassing the background-start check.
         if did and launch_notification_intent(self.serial, key, did, pkg,
                                               self.log):
-            raise_mirror(self.log)
+            raise_mirror(self.log, pkg)
             return True, "chat" if is_chat else "app"
         if did and pkg and bring_app_to_display(self.serial, pkg, did,
                                                 self.log):
-            raise_mirror(self.log)
+            raise_mirror(self.log, pkg)
             return True, "app"
         if ack.get("ok"):
             # It launched somewhere (normally the phone display).

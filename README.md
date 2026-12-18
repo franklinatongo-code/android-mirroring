@@ -44,9 +44,9 @@
 
 | Format | Size | Checksum |
 |--------|------|----------|
-| `Android-Mirror-x86_64.AppImage` | ~76 MB | `e9617cb8…` |
-| `full-sendable-offline-launch.zip` | ~103 MB | `ba49a131…` |
-| `full-sendable-offline-launch.tar.gz` | ~80 MB | `17956abb…` |
+| `Android-Mirror-x86_64.AppImage` | ~76 MB | `09ab44fc…` |
+| `full-sendable-offline-launch.zip` | ~103 MB | `6cc81d83…` |
+| `full-sendable-offline-launch.tar.gz` | ~80 MB | `9784e319…` |
 
 Get it from the **[Releases page](https://github.com/franklinatongo-code/android-mirroring/releases/latest)**.
 
@@ -64,7 +64,7 @@ Every format bundles scrcpy 5.0.1, adb, a portable Python 3.12 with Tkinter/Pill
 | 🔊 **PC audio** | AAC → FLAC → raw fallback, cached per device |
 | 🖱️ **Drag & drop sharing** | Drop a photo/video/document onto the mirror → shared into the app open on the phone |
 | 🖼️ **PC picture → phone clipboard** | Copy an image on the PC, paste it inside any app on the mirror |
-| 📢 **Phone notifications on PC** | Every app's notifications as native desktop alerts — click **Open** to open that exact video, chat or mail inside the mirror; **Dismiss** clears both sides |
+| 📢 **Phone notifications on PC** | Every app's notifications as native desktop alerts — click the notification itself (or **Open**) to open that exact video, chat or mail in that app's mirror window; **Dismiss** clears both sides |
 | ⌨️ **Keyboard focus** | Managed window — shortcuts like `Alt+H` (Home) just work |
 | 🔒 **Fully offline** | No internet or cloud; optional local Wi-Fi fallback reconnects the mirror and notifications if USB is unplugged |
 
@@ -117,14 +117,16 @@ A small companion app (**MirrorLink**, bundled at `companion/mirrorlink.apk`) ad
 Copy any image on the PC (`Ctrl+C` in a browser, screenshot tool, …) — or copy a picture **file** in Files/Nautilus. On the mirrored phone, long-press a text field and **Paste** — the image is there. Text clipboard is still handled by scrcpy and is untouched.
 
 ### 📢 Phone notifications → desktop
-Every notification from every app appears on the PC. Clicking **Open** opens
-the app on the mirror display **at that notification's item** — the YouTube
-video, the chat, the email, the order — not just the app's home screen. Chat
-apps show **Open chat**; everything else shows **Open**.
+Every notification from every app appears on the PC. Clicking the notification
+itself — or **Open** — opens the app on the mirror display **at that
+notification's item**: the YouTube video, the chat, the email, the order — not
+just the app's home screen. With several app windows open (for example YouTube
+and WhatsApp), it uses the window already showing that app instead of the first
+one. Chat apps show **Open chat**; everything else shows **Open**.
 
 | Action | What happens |
 |--------|--------------|
-| **Open / Open chat** | The notifying app is brought up on the mirror, then its own notification intent is delivered, so Android opens the exact item. Chat apps confirm with **"Now in chat with …"**; other apps with **"Opened <app> in the mirror"**. |
+| **Click notification / Open / Open chat** | The notifying app is brought up in its own mirror window, then its own notification intent is delivered, so Android opens the exact item. Chat apps confirm with **"Now in chat with …"**; other apps with **"Opened <app> in the mirror"**. |
 | **Dismiss** | Clears the notification on the phone and on the PC. |
 
 **No per-app setup.** Android normally blocks an app in the background from

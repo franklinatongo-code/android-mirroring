@@ -7,10 +7,10 @@ phone and the desktop:
   PC (browser, screenshot tool, image viewer) — or copy a picture **file** in
   Files/Nautilus — and paste it inside any Android app on the mirrored screen.
 - **Phone notifications → native desktop notifications.** Every app's
-  notifications appear on the PC with **Open** (or **Open chat** for chat
-  apps) and **Dismiss**. Open launches the app on the mirror display at that
-  notification's exact item — the video, the conversation, the mail — and
-  confirms with a toast. Dismiss also clears the notification on the phone.
+  notifications appear on the PC. Click the notification itself (or **Open**,
+  or **Open chat** for chat apps) to launch the app in its own mirror window at
+  that notification's exact item — the video, the conversation, the mail — and
+  confirm with a toast. **Dismiss** clears it on the phone too.
 
 Text clipboard is deliberately **not** touched — scrcpy keeps handling it
 exactly as before.
@@ -135,9 +135,14 @@ Details:
 Android notifications from **all apps** appear as ordinary desktop
 notifications, with no allowlist and no per-app setup:
 
-- **Open** (chat apps say **Open chat**) launches the app on the mirror
-  display **at that notification's item**. A YouTube notification opens the
-  video, a chat opens the conversation, a mail notification opens the message.
+- **Click the notification** (its body), or **Open** (chat apps say **Open
+  chat**), launches the app on the mirror display **at that notification's
+  item**. A YouTube notification opens the video, a chat opens the
+  conversation, a mail notification opens the message. With several app
+  mirror windows open (for example YouTube and WhatsApp), the open targets the
+  window already showing the notifying app instead of whichever window happens
+  to be first; if the app has no window of its own, it falls back to the
+  first mirror display. The matching mirror window is raised as well.
   If the notification carries a `PendingIntent` (the normal case), the bridge
   pre-opens the notifying app on the mirror, waits until it is the top app
   there, then sends the notification's own intent with
@@ -166,9 +171,10 @@ notifications, with no allowlist and no per-app setup:
 - The app dashboard can pause mirroring or exclude specific apps. Ongoing
   media/sync notifications are filtered out, except calls and messages.
 
-> Action buttons need a notification daemon that supports actions. KDE Plasma
-> is verified. On desktops without action support the notification still
-> appears; clicking it behaves like the default action.
+> Action buttons and clicking the body need a notification daemon that
+> supports actions. KDE Plasma is verified. On desktops without action
+> support the notification still appears, but Open/Dismiss and body clicks
+> cannot be delivered.
 
 ### Auto-paste (optional)
 

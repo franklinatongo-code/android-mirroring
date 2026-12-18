@@ -40,5 +40,5 @@ If the phone is not ready, a Tk dialog shows the USB-debugging steps and a
 ## Version
 
 Update `VERSION` before building a new release. The desktop entry and
-`X-AppImage-Version` should match the release tag (`1.4.2` for
-`v1.4.2-offline`).
+`X-AppImage-Version` should match the release tag (`1.4.3` for
+`v1.4.3-offline`).

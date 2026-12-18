@@ -149,8 +149,8 @@ install_desktop_entry() {
     local pixmaps="${DATA_HOME}/pixmaps"
     mkdir -p "${apps}" "${icons}" "${pixmaps}" 2>/dev/null || return 0
 
-    cp -f "${BUNDLE}/${APP_ID}.png" "${icons}/${APP_ID}.png" 2>/dev/null || true
-    cp -f "${BUNDLE}/${APP_ID}.png" "${pixmaps}/${APP_ID}.png" 2>/dev/null || true
+    cp -f "${HERE}/${APP_ID}.png" "${icons}/${APP_ID}.png" 2>/dev/null || true
+    cp -f "${HERE}/${APP_ID}.png" "${pixmaps}/${APP_ID}.png" 2>/dev/null || true
 
     local exec_path
     # Desktop Entry Exec quoting: spaces/quotes are literal inside quotes,
